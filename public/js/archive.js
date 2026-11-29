@@ -156,6 +156,8 @@ export function initArchive() {
       if (msg.clamped) m.clamped = true;                              // bubble was left shortened ("show less")
       if (msg.perf) m.perf = msg.perf;                                // prefill / decode speeds
       if (msg.replyModel) m.replyModel = msg.replyModel;             // which model wrote it
+      if (msg.stickyOps?.length) m.stickyOps = msg.stickyOps;        // sticky-note receipts
+      if (msg.stickyClaim) m.stickyClaim = true;
       // User text highlights / annotations — round-trip so retrieval restores them.
       if (msg.highlights && msg.highlights.length) m.highlights = msg.highlights;
       return m;
@@ -168,6 +170,8 @@ export function initArchive() {
       persona: tab.persona,
       tags: tab.tags || [],
       messages: exportMessages,
+      // Sticky notes attached to the chat (the notes stay on disk; retrieving re-attaches).
+      ...(Array.isArray(tab.stickyIds) && tab.stickyIds.length ? { stickyIds: tab.stickyIds } : {}),
     };
     // Conversation restored from an archive: on re-archiving, update the original archive file to avoid piling up duplicate copies.
     if (tab.sourceArchive) data.sourceArchive = tab.sourceArchive;
@@ -822,6 +826,7 @@ export function initArchive() {
         const tab = createTab(conv.title || t("arch_restoredConv"), messages, conv.personality || null);
         if (conv.persona) tab.persona = conv.persona;
         if (conv.tags) tab.tags = conv.tags;
+        if (Array.isArray(conv.stickyIds) && conv.stickyIds.length) tab.stickyIds = conv.stickyIds;
         // Option 3: record the source archive so re-archiving updates the original file instead of creating a new one (saveTabs persists this field).
         tab.sourceArchive = result.filename;
         state.tabs.unshift(tab);

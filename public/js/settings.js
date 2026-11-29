@@ -277,6 +277,10 @@ function saveChatMessage(message) {
   if (message.thinking) stored.thinking = message.thinking;
   if (message.autoProcess) stored.autoProcess = message.autoProcess;   // /ask -a search-process trace
   if (message.toolSteps && message.toolSteps.length) stored.toolSteps = message.toolSteps;
+  // Sticky notes: what this reply's tags did (receipts), and the "said it edited but
+  // didn't" flag. The notes' text itself lives on disk (server/stickies.js).
+  if (message.stickyOps?.length) stored.stickyOps = message.stickyOps;
+  if (message.stickyClaim) stored.stickyClaim = true;
   // A background-job placeholder must survive a reload as a placeholder (not a blank
   // bubble): persist its id (the job's reattach anchor) + the placeholder fields so
   // restoreBgJobsOnLoad can re-link the job and renderChat re-renders the placeholder.

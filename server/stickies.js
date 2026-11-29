@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 Xiuwen Zheng
+
+// Sticky notes: Markdown documents that live beside the conversation instead of inside
+// it. A chat tab only records which notes it has attached (tab.stickyIds); the notes
+// themselves are here, on disk, so several tabs can share one and every change is kept.
+//
+// Layout:
+//   stickies/<id>/meta.json       { id, title, createdAt, aiWritable, deleted }
+//   stickies/<id>/history.jsonl   one JSON line per revision, FULL content each time
+//
+// Every revision stores the whole text rather than a diff: notes are a few KB, so a few
+// hundred revisions are a few MB, and a broken line costs that one revision instead of
+// every revision after it. Diffs are computed for display. The ledger is append-only;
+// a torn last line (hard kill mid-write) is skipped on load.
+//
+// Concurrency is optimistic: a write names the revision it was based on (baseRev) and
+// is refused with 409 + the current note when that is no longer the head. All the
+// protocol logic (which edit applies where, conflicts with the model's view) lives in
+// the browser; this module is storage with a lock.
+
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const config = require("./config");
+const { sendJson, readBody } = require("./utils");
+
+const DIR = path.join(config.DATA_DIR, "stickies");
+const ID_RE = /^s[0-9a-f]{8}$/;
+const MAX_CONTENT = 4 * 1024 * 1024;   // one note's text; a sanity bound, not a quota
+const MAX_TITLE = 120;
+const ACTORS = new Set(["user", "model", "restore", "revert", "import"]);
+
+// id -> { meta, head, revs }  (head = last revision record incl. content; revs = count)
+const cache = new Map();
+let scanned = false;
+// id -> promise chain, so two writes to one note never interleave.
+const queues = new Map();
+
+function serial(id, fn) {
+  const prev = queues.get(id) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  queues.set(id, next.catch(() => {}));
+  return next;
+}
+
+const noteDir = (id) => path.join(DIR, id);
+const metaFile = (id) => path.join(noteDir(id), "meta.json");
+const historyFile = (id) => path.join(noteDir(id), "history.jsonl");
+
+function writeJsonAtomic(file, obj) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+// Replay one note's ledger. Unparseable lines are skipped, not fatal.
+function readHistory(id) {
+  let raw = "";
+  try { raw = fs.readFileSync(historyFile(id), "utf8"); } catch { return []; }
+  const out = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (Number.isInteger(rec.rev) && typeof rec.content === "string") out.push(rec);
+    } catch { /* torn or corrupt line */ }
+  }
+  return out;
+}
+
+function load(id) {
+  if (!ID_RE.test(id)) return null;
+  if (cache.has(id)) return cache.get(id);
+  let meta;
+  try { meta = JSON.parse(fs.readFileSync(metaFile(id), "utf8")); } catch { return null; }
+  const revs = readHistory(id);
+  const head = revs[revs.length - 1] || { rev: 0, ts: meta.createdAt || 0, actor: "user", content: "" };
+  const entry = { meta: { ...meta, id }, head, revs: revs.length };
+  cache.set(id, entry);
+  return entry;
+}
+
+function scanAll() {
+  if (scanned) return;
+  scanned = true;
+  let names = [];
+  try { names = fs.readdirSync(DIR); } catch { return; }
+  for (const n of names) if (ID_RE.test(n)) load(n);
+}
+
+// What the browser sees. `content` is left out of listings.
+function publicNote(entry, withContent = true) {
+  const { meta, head } = entry;
+  const out = {
+    id: meta.id,
+    title: meta.title || "",
+    aiWritable: meta.aiWritable !== false,
+    deleted: !!meta.deleted,
+    createdAt: meta.createdAt || 0,
+    rev: head.rev,
+    updatedAt: head.ts || meta.createdAt || 0,
+    lastActor: head.actor || "user",
+    lastModel: head.model || "",
+    size: Buffer.byteLength(head.content || "", "utf8"),
+    revs: entry.revs,
+  };
+  if (withContent) out.content = head.content || "";
+  return out;
+}
+
+function cleanTitle(s) {
+  return String(s ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, MAX_TITLE);
+}
+
+// Provenance carried on a revision: who wrote it and from where. All optional.
+function provenance(body) {
+  const actor = ACTORS.has(body.actor) ? body.actor : "user";
+  const p = { actor };
+  for (const k of ["model", "tabId", "msgId"]) {
+    if (typeof body[k] === "string" && body[k]) p[k] = body[k].slice(0, 200);
+  }
+  if (typeof body.summary === "string" && body.summary.trim()) p.summary = body.summary.trim().slice(0, 200);
+  if (Number.isInteger(body.fromRev)) p.fromRev = body.fromRev;   // restore/revert: which revision came back
+  return p;
+}
+
+function appendRevision(entry, content, prov) {
+  const rec = { rev: entry.head.rev + 1, ts: Date.now(), ...prov, content };
+  fs.appendFileSync(historyFile(entry.meta.id), JSON.stringify(rec) + "\n");
+  entry.head = rec;
+  entry.revs += 1;
+  return rec;
+}
+
+function newId() {
+  for (;;) {
+    const id = "s" + crypto.randomBytes(4).toString("hex");
+    if (!fs.existsSync(noteDir(id))) return id;
+  }
+}
+
+// ---------------------------------------------------------------- operations
+
+function createNote(body) {
+  const content = typeof body.content === "string" ? body.content : "";
+  if (content.length > MAX_CONTENT) throw Object.assign(new Error("content too large"), { status: 413 });
+  const id = newId();
+  fs.mkdirSync(noteDir(id), { recursive: true });
+  const meta = { id, title: cleanTitle(body.title), createdAt: Date.now(), aiWritable: body.aiWritable !== false, deleted: false };
+  writeJsonAtomic(metaFile(id), meta);
+  const entry = { meta, head: { rev: 0, ts: meta.createdAt, actor: "user", content: "" }, revs: 0 };
+  cache.set(id, entry);
+  appendRevision(entry, content, provenance(body));
+  return entry;
+}
+
+function writeNote(entry, body) {
+  if (typeof body.content !== "string") throw Object.assign(new Error("content required"), { status: 400 });
+  if (body.content.length > MAX_CONTENT) throw Object.assign(new Error("content too large"), { status: 413 });
+  if (!Number.isInteger(body.baseRev)) throw Object.assign(new Error("baseRev required"), { status: 400 });
+  if (body.baseRev !== entry.head.rev) return { conflict: true };
+  if (body.content === entry.head.content) return { unchanged: true };
+  appendRevision(entry, body.content, provenance(body));
+  return {};
+}
+
+function restoreNote(entry, body) {
+  const rev = Number(body.rev);
+  const old = readHistory(entry.meta.id).find((r) => r.rev === rev);
+  if (!old) throw Object.assign(new Error("no such revision"), { status: 404 });
+  if (Number.isInteger(body.baseRev) && body.baseRev !== entry.head.rev) return { conflict: true };
+  if (old.content === entry.head.content) return { unchanged: true };
+  const actor = body.actor === "revert" ? "revert" : "restore";
+  appendRevision(entry, old.content, provenance({ ...body, actor, fromRev: rev }));
+  return {};
+}
+
+function patchMeta(entry, body) {
+  const meta = { ...entry.meta };
+  if (body.title !== undefined) meta.title = cleanTitle(body.title);
+  if (body.aiWritable !== undefined) meta.aiWritable = !!body.aiWritable;
+  if (body.deleted !== undefined) meta.deleted = !!body.deleted;
+  writeJsonAtomic(metaFile(meta.id), meta);
+  entry.meta = meta;
+}
+
+// ---------------------------------------------------------------- HTTP
+
+function fail(res, e) {
+  sendJson(res, e.status || (e instanceof SyntaxError ? 400 : 500), { error: e.message || String(e) });
+}
+
+// Routes under /api/stickies. Returns true when the request was handled.
+function handle(req, res) {
+  const url = new URL(req.url, "http://x");
+  const parts = url.pathname.split("/").filter(Boolean);   // ["api","stickies",id?,sub?,n?]
+  if (parts[0] !== "api" || parts[1] !== "stickies") return false;
+  const id = parts[2];
+  const sub = parts[3];
+
+  // GET /api/stickies?ids=a,b  → those notes with content (missing ids are listed apart)
+  // GET /api/stickies          → every note, without content, newest first
+  if (!id && req.method === "GET") {
+    const ids = url.searchParams.get("ids");
+    if (ids !== null) {
+      const want = ids.split(",").map((s) => s.trim()).filter(Boolean).slice(0, 200);
+      const notes = [], missing = [];
+      for (const w of want) {
+        const e = load(w);
+        if (e) notes.push(publicNote(e)); else missing.push(w);
+      }
+      sendJson(res, 200, { notes, missing });
+      return true;
+    }
+    scanAll();
+    const withDeleted = url.searchParams.get("deleted") === "1";
+    const q = (url.searchParams.get("q") || "").trim().toLowerCase();
+    const notes = [...cache.values()]
+      .filter((e) => withDeleted || !e.meta.deleted)
+      .filter((e) => !q || (e.meta.title || "").toLowerCase().includes(q) || (e.head.content || "").toLowerCase().includes(q))
+      .map((e) => publicNote(e, false))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    sendJson(res, 200, { notes });
+    return true;
+  }
+
+  if (!id && req.method === "POST") {
+    readBody(req)
+      .then((body) => { const e = createNote(body); sendJson(res, 200, { note: publicNote(e) }); })
+      .catch((e) => fail(res, e));
+    return true;
+  }
+
+  if (!id || !ID_RE.test(id)) { sendJson(res, 400, { error: "bad id" }); return true; }
+
+  if (!sub && req.method === "GET") {
+    const e = load(id);
+    if (!e) sendJson(res, 404, { error: "not found" });
+    else sendJson(res, 200, { note: publicNote(e) });
+    return true;
+  }
+
+  // GET /api/stickies/:id/history → revisions newest first, without content
+  if (sub === "history" && req.method === "GET") {
+    const e = load(id);
+    if (!e) { sendJson(res, 404, { error: "not found" }); return true; }
+    const revs = readHistory(id).map(({ content, ...r }) => ({ ...r, size: Buffer.byteLength(content, "utf8") })).reverse();
+    sendJson(res, 200, { revs });
+    return true;
+  }
+
+  // GET /api/stickies/:id/rev/:n → one revision with content
+  if (sub === "rev" && req.method === "GET") {
+    const n = Number(parts[4]);
+    const rec = load(id) && readHistory(id).find((r) => r.rev === n);
+    if (!rec) sendJson(res, 404, { error: "not found" });
+    else sendJson(res, 200, { rev: rec });
+    return true;
+  }
+
+  const mutate = (fn) => {
+    readBody(req)
+      .then((body) => serial(id, () => {
+        const e = load(id);
+        if (!e) { sendJson(res, 404, { error: "not found" }); return; }
+        const r = fn(e, body) || {};
+        if (r.conflict) sendJson(res, 409, { error: "conflict", note: publicNote(e) });
+        else sendJson(res, 200, { note: publicNote(e), ...(r.unchanged ? { unchanged: true } : {}) });
+      }))
+      .catch((e) => fail(res, e));
+    return true;
+  };
+
+  if (!sub && req.method === "PUT") return mutate(writeNote);
+  if (!sub && req.method === "PATCH") return mutate((e, body) => { patchMeta(e, body); });
+  if (sub === "restore" && req.method === "POST") return mutate(restoreNote);
+
+  sendJson(res, 405, { error: "method not allowed" });
+  return true;
+}
+
+module.exports = { handle };

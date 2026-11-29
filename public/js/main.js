@@ -17,7 +17,8 @@ import { initOllama, loadModels, loadImageModels, loadComfyModels, refreshBgWork
 import { setDeps as imageGenSetDeps, videoThumbnail, videoNaturalSize, comfyModelSupportsRefMask } from './image-gen.js';
 import { setDeps as voiceGenSetDeps } from './voice-gen.js';
 import { setRenderChat as translateSetRenderChat, stopTranslation } from './translate.js';
-import { renderChat, sendMessage, setGenerating, regenerateReply, analyzeMedia, generateProactiveReply, markStopping, showSendError, initHighlightUI } from './chat.js';
+import { renderChat, sendMessage, setGenerating, regenerateReply, analyzeMedia, generateProactiveReply, markStopping, showSendError, initHighlightUI, retryReplyAt } from './chat.js';
+import { initStickyDock, setStickyDockDeps, relocalizeStickyDock } from './sticky-dock.js';
 import { setDeps as urlFetchSetDeps, handleUrlCommand, handleMultiUrlCommand } from './url-fetch.js';
 import { setToolCmdDeps } from './tool-cmd.js';
 import { openToolsDialog, refreshToolsConfigBtn } from './tools-dialog.js';
@@ -208,6 +209,7 @@ dom.uiLanguageSelect.addEventListener("change", () => {
   refreshMemoryManageBtn(); // label carries a count, so it's not in the static i18n bindings
   renderReminderList(); // empty-state text is localized (reminder_listEmpty)
   relocalizeAvatarPicker(); // avatar tooltips are localized (avatar_*)
+  relocalizeStickyDock(); // dock labels are built in JS
   refreshToolsConfigBtn(); // label carries a count, so it's not in the static i18n bindings
   renderChat();
   saveCurrentSettings();
@@ -3040,6 +3042,10 @@ initPanelResize();
 
 // Selection toolbar for highlighting / annotating message text.
 initHighlightUI();
+
+// Sticky notes: the dock right of the chat + the 🗒️ composer toggle (js/sticky-dock.js).
+setStickyDockDeps({ renderChat, saveChat, retryReply: retryReplyAt });
+initStickyDock();
 
 // Initial render
 saveTabs();

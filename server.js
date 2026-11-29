@@ -64,6 +64,7 @@ const { handleVideoEdit, handleGrabFrame } = require("./server/video-edit"); // 
 const skills = require("./server/skills");   // model prompt-writing guides for /skill
 const feeds = require("./server/feeds");    // news-feeds.md: news subscription library
 const comfyRelay = require("./server/comfy-relay"); // ComfyUI progress socket + Stop, bridged same-origin
+const stickies = require("./server/stickies");    // sticky notes: shared Markdown docs the AI edits in place
 
 console.log("[hey-koko] All modules loaded, starting server...");
 
@@ -598,6 +599,12 @@ const server = http.createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/parse-html") {
     parseHtml(req, res);
     return;
+  }
+
+  // Sticky notes (server/stickies.js): GET/POST /api/stickies, GET/PUT/PATCH /api/stickies/:id,
+  // GET …/history, GET …/rev/:n, POST …/restore.
+  if (req.url === "/api/stickies" || req.url.startsWith("/api/stickies/") || req.url.startsWith("/api/stickies?")) {
+    if (stickies.handle(req, res)) return;
   }
 
   // Gallery: on-disk home of every generated/uploaded artifact (server/gallery.js).

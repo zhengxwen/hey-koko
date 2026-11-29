@@ -35,6 +35,10 @@ import { getNumCtx, getLlmTimeout, recordContextUsage, renderContextMeter } from
 import { addMemory, getMemoryPromptBlock } from './memory.js';
 import { parseRemind, addReminder, describeReminder, markActivity } from './proactive.js';
 import { activeToolSchemas, executeTool, getToolLabel, searchEngineChoice, toolsActive, toolsSystemHint } from './tools.js';
+import { openInlineEditor } from './inline-editor.js';
+import { refreshTabStickies, stickySystemRules, stickyContextBlock, stickySeen, failedOps, applyStickyReply,
+         stickyStreamDisplay, stickyDisplayText, revertStickyOps, tabStickyIds } from './sticky.js';
+import { renderStickyReceipts, openSaveToNoteMenu, handleStickyCommand, stickyStreamLabel, syncStickyDock, closeStickyDock } from './sticky-dock.js';
 import { applyHighlights, captureAnchor, highlightsInSelection, registerHighlightHost, resolveHighlightHost } from './highlight.js';
 
 // ⚙ "Thinking effort" (More options). "" = leave it alone, which is what every model
@@ -853,6 +857,9 @@ function forkConversation(index) {
   if (tab.tags && tab.tags.length > 0) {
     newTab.tags = tab.tags.map(t => ({ ...t }));
   }
+  // Sticky notes are SHARED by the fork, not copied (they live outside the chat); the
+  // dock's ⋯ → "Duplicate as an independent copy" splits one off when wanted.
+  if (tabStickyIds(tab).length) { newTab.stickyIds = [...tab.stickyIds]; newTab.stickyOpen = tab.stickyOpen || null; }
   const tabIndex = state.tabs.indexOf(tab);
   state.tabs.splice(tabIndex, 0, newTab);
   switchTab(newTab.id);
@@ -1512,6 +1519,15 @@ function isResendable(msg) {
   return !!msg && msg.role === "user" && !/^\/(memory|remind)(\s|$)/.test(msg.content || "");
 }
 
+// Ask again for the reply at `index` (the sticky "the AI said it changed the note but
+// didn't" receipt): resend the user turn it answers.
+export function retryReplyAt(index) {
+  const msgs = getActiveTab()?.messages || [];
+  for (let i = index - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user") { resendChatMessage(i); return; }
+  }
+}
+
 function resendChatMessage(index) {
   if (state.currentAbortController || state.imageGenAbortController) return;
   // Block only if THIS bubble's own in-page job is still running (would clobber it).
@@ -1528,6 +1544,11 @@ function resendChatMessage(index) {
   // A locked reply is kept; the new reply is inserted before it (at index+1). A bg
   // placeholder (a running job's bubble) is NOT removed — that would orphan the job.
   if (tab.messages[index + 1]?.role === "assistant" && !tab.messages[index + 1].locked && !tab.messages[index + 1].bgPlaceholder) {
+    // The reply being replaced edited sticky notes: put them back where it found them
+    // (only if nothing has touched them since), so the new attempt starts from the same
+    // text. The next turn's refresh waits for this.
+    const replaced = tab.messages[index + 1];
+    if (replaced.stickyOps?.length) revertStickyOps(replaced, tab.id).catch(() => {});
     tab.messages.splice(index + 1, 1);
   }
   saveChat();
@@ -1945,9 +1966,12 @@ function buildMessages(tabId = state.activeTabId, contextEndIndex = -1) {
   const sendTime = dom.sendTimeToggle?.checked !== false;
   // (A) Give the model an absolute clock so it can be time-aware (e.g. "this late?").
   const timeBlock = sendTime ? `\n\n${getPrompt("currentTimeContext", new Date())}` : "";
+  // Sticky-note rules: only while the tab has notes, and static, so the system prompt
+  // stays identical turn to turn (the notes' text rides on the newest user turn below).
+  const stickyRules = stickySystemRules(tab);
   const system = `${dom.persona.value}
 
-${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}`;
+${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}${stickyRules}`;
 
   // Find the last compact boundary - only include messages after it
   let startIndex = 0;
@@ -2033,6 +2057,9 @@ ${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}`;
 
   const mapped = [];
   let summaryMappedIdx = -1;
+  let lastUserOut = null;          // the newest user turn as sent — sticky notes ride on it
+  let prevAssistant = null;        // the assistant bubble before that turn (its failed sticky ops)
+  let assistantSoFar = null;
   for (const msg of relevantMessages) {
     // Folded bubbles are excluded from the model context entirely — this runs
     // before the compact-summary/file-preview branches so folding ANY bubble
@@ -2106,7 +2133,16 @@ ${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}`;
     }
     if (prefix) message.content = `${prefix}${msg.content || ""}`.trimEnd();
     mapped.push(message);
+    if (msg.role === "user") { lastUserOut = message; prevAssistant = assistantSoFar; }
+    else if (msg.role === "assistant") assistantSoFar = msg;
     if (msg.timestamp) lastTs = msg.timestamp;
+  }
+  // Sticky notes: their CURRENT text goes in front of the newest user turn — never into
+  // the system prompt, where every edit would invalidate the whole cached prefix. A
+  // failure of the previous reply's tags is told to the model there too, so it can redo.
+  {
+    const block = stickyContextBlock(tab, failedOps(prevAssistant));
+    if (block && lastUserOut) lastUserOut.content = `${block}\n\n${lastUserOut.content || ""}`;
   }
 
   // Fit the history into the configured context window (num_ctx) instead of a fixed
@@ -2462,8 +2498,11 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
   const replyModel = dom.modelSelect.value;
   const showThinking = dom.showThinkingCheckbox?.checked || false;
 
+  let stickySeenRevs = {};
   try {
+    await refreshTabStickies(tabId);   // buildMessages reads the sticky cache synchronously
     const messages = await hydrateOutgoingImages(buildMessages(tabId, contextEndIndex));
+    stickySeenRevs = stickySeen(tab);
     // Surface how many images this request carries on the "sending" pill (foreground only —
     // bg jobs run headless without it).
     if (!bg) {
@@ -2600,7 +2639,7 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
         if (state.activeTabId === tabId) {
           scheduleStreamRender(() => {
             const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-            if (md) { md.innerHTML = markdownToHtml(content); scrollChatToEndIfPinned(); }
+            if (md) { md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel)); scrollChatToEndIfPinned(); }
           });
         }
       }
@@ -2625,9 +2664,16 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
     if (!bg) state.streamingInfo = null;
     if (!bg && state.activeTabId === tabId) {
       const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-      if (md) md.innerHTML = markdownToHtml(content);
+      if (md) md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel));
     }
+    // Sticky tags → note revisions; the stored reply keeps the tags, minus rewrite bodies.
+    // A Stop can also end here (the reader is cancelled rather than throwing), so ask the
+    // signal: a stopped reply writes nothing to any note.
+    const sticky = await applyStickyReply(tabId, content, { seen: stickySeenRevs, model: replyModel, cutOff: cutReason, aborted: !!abortController.signal?.aborted });
+    content = sticky.content;
     const reply = { role: "assistant", content, timestamp: Date.now(), genMs: Date.now() - genStart, ...replyMeta };
+    if (sticky.stickyOps) reply.stickyOps = sticky.stickyOps;
+    if (sticky.stickyClaim) reply.stickyClaim = true;
     const perfInfo = recordStatsOn() ? replyPerf(perf) : null;
     if (perfInfo) reply.perf = perfInfo;
     if (recordStatsOn() && replyModel) reply.replyModel = replyModel;
@@ -2655,7 +2701,7 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
       showExpression(detectExpression(content));
       if (dom.autoSpeakCheckbox.checked && state.activeTabId === tabId) {
         const lastSpeakBtn = dom.messagesEl.querySelector(".message.assistant:last-child .speakMessage");
-        if (lastSpeakBtn) speakMessage(content, lastSpeakBtn);
+        if (lastSpeakBtn) speakMessage(stickyDisplayText(content), lastSpeakBtn);
       }
     }
   } catch (error) {
@@ -2670,9 +2716,12 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
       if (content.trim()) {
         if (state.activeTabId === tabId) {
           const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-          if (md) md.innerHTML = markdownToHtml(content);
+          if (md) md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel));
         }
-        const reply = { role: "assistant", content: content.trim(), timestamp: Date.now(), genMs: Date.now() - genStart, ...replyMeta };
+        // Stopped: nothing is written to a note (a half rewrite would truncate it).
+        const sticky = await applyStickyReply(tabId, content.trim(), { seen: stickySeenRevs, model: replyModel, aborted: true });
+        const reply = { role: "assistant", content: sticky.content, timestamp: Date.now(), genMs: Date.now() - genStart, ...replyMeta };
+        if (sticky.stickyOps) reply.stickyOps = sticky.stickyOps;
         const perfInfo = recordStatsOn() ? replyPerf(perf) : null;
         if (perfInfo) reply.perf = perfInfo;
         if (recordStatsOn() && replyModel) reply.replyModel = replyModel;
@@ -2741,8 +2790,10 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
 
   let content = "";
   try {
+    await refreshTabStickies(tabId);
     const messages = await hydrateOutgoingImages(
       [...buildMessages(tabId, contextEndIndex), { role: "user", content: instruction }]);
+    const stickySeenRevs = stickySeen(tab);
     setSendingImageCount(countOutgoingImages(messages));
     const response = await fetch("/api/chat", {
       method: "POST",
@@ -2790,7 +2841,7 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
       if (state.activeTabId === tabId) {
         scheduleStreamRender(() => {
           const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-          if (md) { md.innerHTML = markdownToHtml(content); scrollChatToEndIfPinned(); }
+          if (md) { md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel)); scrollChatToEndIfPinned(); }
         });
       }
     }
@@ -2813,7 +2864,10 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
     if (bubble) bubble.remove();
     if (!content) return;
 
-    const reply = { role: "assistant", content, timestamp: Date.now() };
+    const sticky = await applyStickyReply(tabId, content, { seen: stickySeenRevs, model: dom.modelSelect.value, aborted: abortController.signal.aborted });
+    const reply = { role: "assistant", content: sticky.content, timestamp: Date.now() };
+    if (sticky.stickyOps) reply.stickyOps = sticky.stickyOps;
+    if (sticky.stickyClaim) reply.stickyClaim = true;
     if (inPlace && insertIndex <= tab.messages.length) tab.messages.splice(insertIndex, 0, reply);
     else tab.messages.push(reply);
     saveChat();
@@ -2821,7 +2875,7 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
     showExpression(detectExpression(content));
     if (dom.autoSpeakCheckbox.checked && state.activeTabId === tabId) {
       const lastSpeakBtn = dom.messagesEl.querySelector(".message.assistant:last-child .speakMessage");
-      if (lastSpeakBtn) speakMessage(content, lastSpeakBtn);
+      if (lastSpeakBtn) speakMessage(stickyDisplayText(content), lastSpeakBtn);
     }
   } catch (error) {
     // Proactive failures are silent — just clean up the pending bubble.
@@ -3010,7 +3064,9 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
   setPending(t("msg_thinking"));
 
   const genStart = Date.now();
+  await refreshTabStickies(tabId);
   const messages = await hydrateOutgoingImages(buildMessages(tabId, contextEndIndex));
+  const stickySeenRevs = stickySeen(tab);
   // Tell the model what tools exist and when to use them (in the prompt language) —
   // only the ones actually offered, see toolsSystemHint().
   if (messages[0] && messages[0].role === "system") {
@@ -3110,7 +3166,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
           const details = pending?.querySelector(".thinking-details");
           if (details && details.open) { details.open = false; const s = details.querySelector("summary"); if (s) s.textContent = t("msg_thinkingSummary"); }
         }
-        if (live?.md) scheduleStreamRender(() => { if (live?.md) { live.md.innerHTML = markdownToHtml(content); scrollChatToEndIfPinned(); } });
+        if (live?.md) scheduleStreamRender(() => { if (live?.md) { live.md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel)); scrollChatToEndIfPinned(); } });
       }
     };
     while (true) {
@@ -3193,8 +3249,11 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
     // explains itself in this case (chat_zonedOut + failInfo); this one now does too, and
     // keeps the 🔧 steps so you can still see what it did before going quiet.
     const empty = !finalContent.trim();
-    const reply = { role: "assistant", content: finalContent.trim() || t("chat_zonedOut"),
+    const sticky = empty ? null : await applyStickyReply(tabId, finalContent.trim(), { seen: stickySeenRevs, model: replyModel, aborted: abortController.signal.aborted });
+    const reply = { role: "assistant", content: sticky ? sticky.content : t("chat_zonedOut"),
                     timestamp: Date.now(), genMs: Date.now() - genStart };
+    if (sticky?.stickyOps) reply.stickyOps = sticky.stickyOps;
+    if (sticky?.stickyClaim) reply.stickyClaim = true;
     if (empty) {
       // reason "stop" = the turn ended normally; the headline then comes from what is
       // missing (thought but never answered / produced no tokens at all / tokens but no
@@ -3219,7 +3278,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
       showExpression(detectExpression(finalContent));
       if (dom.autoSpeakCheckbox.checked && state.activeTabId === tabId) {
         const btn = dom.messagesEl.querySelector(".message.assistant:last-child .speakMessage");
-        if (btn) speakMessage(finalContent, btn);
+        if (btn) speakMessage(stickyDisplayText(finalContent), btn);
       }
     } catch (e) {
       console.error("[agenticReply] post-render error (reply is fine):", e);
@@ -3669,6 +3728,13 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
     }
     saveChat();
     if (state.activeTabId === tabId) renderChat();
+    return;
+  }
+
+  // Handle /sticky [title] — open the sticky dock / make a new note. A UI command: it
+  // leaves no bubble behind (the note itself is the record).
+  if (content && /^\/sticky(\s|$)/.test(content)) {
+    await handleStickyCommand(content.replace(/^\/sticky\s*/, ""));
     return;
   }
 
@@ -5205,6 +5271,19 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
       copyButton.textContent = "📋";
       copyButton.addEventListener("click", () => copyMessageText(content, copyButton, item));
       leftActions.appendChild(copyButton);
+
+      // 🗒️ put this reply into a sticky note — the manual route when a model wrote the
+      // text into the bubble instead of using the note tags.
+      if (role === "assistant") {
+        const noteButton = document.createElement("button");
+        noteButton.className = "messageAction stickySaveMessage";
+        noteButton.type = "button";
+        noteButton.title = t("sticky_saveToNote");
+        noteButton.setAttribute("aria-label", t("sticky_saveToNote"));
+        noteButton.textContent = "🗒️";
+        noteButton.addEventListener("click", (e) => { e.stopPropagation(); openSaveToNoteMenu(noteButton, index); });
+        leftActions.appendChild(noteButton);
+      }
     }
 
     // 🕘 sits right of 复制 — and only on a bubble that actually has older versions.
@@ -5392,45 +5471,15 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         // its × and keeps resend from replacing it — editing is the same promise.
         if (getActiveTab().messages[index]?.locked) return;
         const original = getActiveTab().messages[index]?.content || "";
-        const textWidth = text.offsetWidth;
-        const input = document.createElement("textarea");
-        input.className = "editMessageInput";
-        input.style.width = textWidth + "px";
-        input.value = original;
-        input.rows = Math.max(2, original.split("\n").length);
-        text.replaceWith(input);
-        input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
-        // Grow the box to show the whole message (wrapped lines included), capped at
-        // half the viewport so long messages scroll within the textarea instead of
-        // taking over the screen. Keep growing as the user types.
-        const autosizeInput = () => {
-          input.style.height = "auto";
-          input.style.height = Math.min(input.scrollHeight + 2, Math.round(window.innerHeight * 0.5)) + "px";
-        };
-        autosizeInput();
-        input.addEventListener("input", autosizeInput);
-        // Four ways out, one per intention:
-        //   Enter          save, and ask again — but only if the text actually changed.
-        //                  A user turn is edited in order to re-ask, so the plain key
-        //                  does the whole act; re-running an untouched bubble is not
-        //                  what it was pressed for, so an unchanged Enter just closes.
-        //   Ctrl/Cmd+Enter save the wording and stop there (fix a typo in the record).
-        //   Escape         throw the edit away, leave the bubble as it was.
-        //   click outside  save, don't send. Clicking elsewhere is not a decision to
-        //                  discard what you typed — it is the least destructive reading.
-        // Resend only happens where 重发 itself would appear (a user turn that is not
-        // /memory or /remind); resendChatMessage carries the in-page-job guard.
-        // Removing the textarea fires `blur`, whose handler calls this again — and the
-        // second call would try to replace a node that is no longer in the document
-        // (which throws, and swallowed the resend below). One shot per editor.
-        let editorClosed = false;
-        function finishEdit(mode) {            // "send" | "save" | "cancel"
-          if (editorClosed) return;
-          editorClosed = true;
-          const newContent = input.value.trim();
-          const changed = !!newContent && newContent !== original;
-          if (mode !== "cancel" && changed) {
+        // The shared in-place editor (inline-editor.js — sticky notes use the same one):
+        // Enter saves and, on a user turn, asks again; Ctrl/Cmd+Enter only saves;
+        // Escape discards; clicking outside saves. Resend only happens where 重发 itself
+        // would appear (a user turn that is not /memory or /remind); resendChatMessage
+        // carries the in-page-job guard.
+        openInlineEditor(text, {
+          original,
+          width: text.offsetWidth,
+          onCommit: (newContent, mode) => {
             const scrollY = dom.messagesEl.scrollTop;
             const tab = getActiveTab();
             // Stash the version this edit replaces (with its own time), so 🕘 can
@@ -5441,23 +5490,9 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
             saveChat();
             renderChat();
             dom.messagesEl.scrollTop = scrollY;
-          } else {
-            input.replaceWith(text);
-          }
-          if (mode === "send" && changed && isResendable(getActiveTab()?.messages?.[index])) {
-            resendChatMessage(index);
-          }
-        }
-        input.addEventListener("keydown", (e) => {
-          // Shift+Enter stays a newline. Cmd is Ctrl's twin here, as it is everywhere
-          // else in this app (see the library's Cmd/Ctrl+Enter import).
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            finishEdit(e.ctrlKey || e.metaKey ? "save" : "send");
-          }
-          if (e.key === "Escape") { finishEdit("cancel"); }
+            if (mode === "send" && isResendable(getActiveTab()?.messages?.[index])) resendChatMessage(index);
+          },
         });
-        input.addEventListener("blur", () => finishEdit("save"));
       });
     }
     item.appendChild(text);
@@ -5962,6 +5997,7 @@ export function renderChat() {
     highlightCodeBlocks();
     renderMermaidDiagrams();
     addBlockCopyButtons();
+    syncStickyDock();
     return;
   }
 
@@ -5981,7 +6017,11 @@ export function renderChat() {
       ? message.contextImages.map((img) => mediaSrc(img))
       : undefined);
     const previews = message.displayImages;
-    const el = renderMessage(message.role, message.content, previews, index, message.timestamp, genImages, message.generatedThumbnails, message.generatedVideos, message.videoMimes, message.generatedAudio, message.audioMime, message.generatedVideoThumbnails);
+    // A reply carrying sticky tags shows only the words around them; the tags become
+    // receipts (renderStickyReceipts below). The stored content keeps the tags.
+    const shownContent = message.role === "assistant" ? stickyDisplayText(message.content) : message.content;
+    const el = renderMessage(message.role, shownContent, previews, index, message.timestamp, genImages, message.generatedThumbnails, message.generatedVideos, message.videoMimes, message.generatedAudio, message.audioMime, message.generatedVideoThumbnails);
+    if (el && message.role === "assistant" && (message.stickyOps?.length || message.stickyClaim)) renderStickyReceipts(el, message, index);
     // Tag with the stable id so the jobs drawer can scroll a finished job into view.
     if (el && message.id) el.dataset.msgId = message.id;
     // Backfill posters for videos generated before thumbnails existed, so they
@@ -6165,7 +6205,7 @@ export function renderChat() {
       sendSucceeded();
       const body = document.createElement("div");
       body.className = "markdownBody";
-      body.innerHTML = markdownToHtml(state.streamingInfo.content);
+      body.innerHTML = markdownToHtml(stickyStreamDisplay(state.streamingInfo.content, stickyStreamLabel));
       bubble.appendChild(body);
     }
     const idx = state.streamingInfo.insertIndex;
@@ -6210,6 +6250,7 @@ export function renderChat() {
   else if (keepPosition) setScrollTop(prevScrollTop);
   refreshScrollState();
   updateHighlightsUI();   // keep the highlights browser badge/list in sync
+  syncStickyDock();       // the sticky dock follows the active tab
 }
 
 // ── Text highlighting / annotation ────────────────────────────────────────
@@ -6801,7 +6842,7 @@ function renderHighlightsPanel(items = gatherHighlights()) {
   }
 }
 
-function openHighlightsPanel() { document.querySelector(".shell")?.classList.add("hlOpen"); renderHighlightsPanel(); }
+function openHighlightsPanel() { closeStickyDock(); document.querySelector(".shell")?.classList.add("hlOpen"); renderHighlightsPanel(); }
 function closeHighlightsPanel() { document.querySelector(".shell")?.classList.remove("hlOpen"); }
 function toggleHighlightsPanel() {
   const shell = document.querySelector(".shell");

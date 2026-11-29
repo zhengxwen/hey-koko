@@ -9813,3 +9813,198 @@ body.isResizingComposer {
 #boxCanvas,
 .panelResizer,
 .veditSplit { touch-action: none; }
+
+/* ===== Sticky notes (sticky-dock.js) ======================================
+   The dock is grid column 4 of .shell — it squeezes the chat, never covers it
+   (same as the highlights panel, and the two are never open together). */
+#stickyDock { display: none; }
+/* Capped at 45vw so a dragged-wide dock never squeezes the chat to nothing on a smaller window. */
+.shell.stickyOpen { grid-template-columns: var(--panel-w, 320px) 10px minmax(0, 1fr) min(var(--sticky-w, 380px), 45vw); }
+.shell.stickyOpen.panelCollapsed { grid-template-columns: 0 10px minmax(0, 1fr) min(var(--sticky-w, 380px), 45vw); }
+.shell.stickyOpen #stickyDock {
+  display: flex;
+  flex-direction: column;
+  grid-column: 4;
+  grid-row: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.stickyDock {
+  position: relative;
+  background: var(--panel);
+  border: 1px solid var(--surface-hover);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+/* Every button in the dock opts out of the global accent-filled 42px button. */
+.stickyBtn {
+  min-height: 0;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.3;
+  border: 1px solid transparent;
+}
+.stickyBtn:hover { background: var(--surface-hover); }
+.stickyBtn.isOn { background: var(--surface-hover); }
+.stickyBtn.stickyPrimary { background: var(--accent); color: #fff; }
+.stickyBtn.stickyPrimary:hover { background: var(--accent-strong); }
+.stickyResizer {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 6px;
+  cursor: col-resize; z-index: 2;
+}
+.stickyResizer:hover { background: var(--accent-subtle); }
+.stickyHead {
+  display: flex; align-items: center; gap: 6px;
+  padding: 10px 10px 8px 14px;
+  border-bottom: 1px solid var(--surface-hover);
+}
+.stickyTitle { font-weight: 600; margin-right: auto; }
+.stickyIconBtn { font-size: 18px; line-height: 1; padding: 2px 8px; color: var(--muted); }
+.stickyIconBtn:hover { color: var(--ink); }
+.stickyChips {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 8px 12px; border-bottom: 1px solid var(--surface-hover);
+}
+.stickyChips[hidden] { display: none; }
+.stickyChip {
+  position: relative;
+  border: 1px solid var(--surface-hover);
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-size: 12px;
+  max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.stickyChip.isActive { background: var(--accent); color: #fff; border-color: var(--accent); }
+.stickyChip.isActive:hover { background: var(--accent-strong); }
+.stickyChip.isGone { text-decoration: line-through; opacity: 0.6; }
+.stickyDot { color: var(--accent); margin-left: 4px; font-size: 10px; }
+.stickyRename {
+  width: auto; min-width: 120px; max-width: 100%;
+  padding: 2px 10px; border-radius: 999px; font-size: 12px;
+}
+.stickyBar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 10px 6px 14px;
+  border-bottom: 1px solid var(--surface-hover);
+}
+.stickyBar[hidden] { display: none; }
+.stickyMeta { color: var(--muted); font-size: 12px; margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stickyTools { display: inline-flex; gap: 2px; flex: none; }
+.stickyBanner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px 12px; font-size: 13px;
+  background: color-mix(in srgb, var(--warn, #d98324) 12%, var(--panel));
+  border-bottom: 1px solid var(--surface-hover);
+}
+.stickyBanner[hidden] { display: none; }
+.stickyBanner > span { flex: 1 1 100%; }
+.stickyBody { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px 16px; display: flex; flex-direction: column; }
+.stickyView { flex: 1; min-height: 60px; cursor: text; }
+.stickyEmpty { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.stickyEmptyActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.stickyEditor {
+  flex: 1;
+  min-height: 240px;
+  height: 100%;
+  resize: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+@keyframes stickyFlash { 0% { background: var(--accent-focus); } 100% { background: transparent; } }
+.stickyFlash { animation: stickyFlash 1.6s ease; border-radius: 6px; }
+
+/* ＋ menu: new note + attach an existing one. */
+.stickyAddMenu {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-bottom: 1px solid var(--surface-hover);
+  background: var(--paper);
+}
+.stickyAddMenu[hidden] { display: none; }
+.stickyMenuNew { align-self: flex-start; }
+.stickySearch { padding: 6px 10px; font-size: 13px; }
+.stickyPickList { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; }
+.stickyPickRow { display: flex; align-items: baseline; gap: 8px; text-align: left; width: 100%; }
+.stickyPickTitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stickyPickMeta { color: var(--muted); font-size: 11px; flex: none; }
+
+/* Popover menus (⋯, 🗒️ on a bubble). */
+.stickyMenu {
+  position: fixed; z-index: 300;
+  display: flex; flex-direction: column; padding: 4px; min-width: 180px; max-width: 320px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.stickyMenuItem { text-align: left; padding: 6px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stickyMenuItem.isDanger { color: var(--danger, #d33); }
+
+/* The composer toggle and its count. */
+.stickyToggle { position: relative; }
+.stickyToggleBadge {
+  position: absolute; top: -5px; right: -6px; min-width: 14px; height: 14px;
+  padding: 0 3px; border-radius: 7px; background: var(--accent); color: #fff;
+  font-size: 9px; line-height: 14px; text-align: center; box-sizing: border-box;
+}
+.stickyToggleBadge[hidden] { display: none; }
+
+/* Receipts in a reply bubble. */
+.stickyReceipts { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 6px; }
+.message.stickyOnly .stickyReceipts { margin-bottom: 0; }
+.stickyReceipt {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+  font-size: 12.5px; color: var(--muted);
+  padding: 4px 8px; border-radius: 8px; background: var(--accent-subtle);
+  border: 1px solid var(--line);
+}
+.stickyReceipt.isWarn { background: color-mix(in srgb, var(--warn, #d98324) 9%, transparent); }
+.stickyRcptName { font-weight: 600; padding: 1px 4px; }
+.stickyRcptStats { font-variant-numeric: tabular-nums; }
+.stickyRcptBtn { font-size: 12px; padding: 1px 7px; border-color: var(--line); }
+.message.stickyJump { box-shadow: 0 0 0 3px var(--accent); transition: box-shadow 0.3s; }
+.stickySaveMessage { width: auto; padding: 0 7px; font-size: 12px; }
+
+/* Dialogs: diff, AI proposal, history. */
+.stickyModal { width: min(760px, 94vw); max-height: 84vh; }
+.stickyModalClose { margin-left: auto; }
+.stickyModalBody { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 14px; }
+.stickyDiff {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.45;
+  border: 1px solid var(--line); border-radius: 8px; overflow: auto;
+}
+.stickyDiffLine { display: flex; white-space: pre-wrap; word-break: break-word; }
+.stickyDiffLine.isAdd { background: rgba(46, 160, 67, 0.16); }
+.stickyDiffLine.isDel { background: rgba(248, 81, 73, 0.16); }
+.stickyDiffSign { flex: none; width: 18px; text-align: center; color: var(--muted); user-select: none; }
+.stickyDiffText { flex: 1; min-width: 0; padding-right: 8px; }
+.stickyDiffFold { color: var(--muted); padding: 2px 18px; background: var(--surface); font-size: 11px; }
+.stickyProposal { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; margin: 0; }
+.stickyHistModal { width: min(980px, 96vw); height: 80vh; }
+.stickyHistCols { display: flex; gap: 12px; height: 100%; min-height: 0; }
+.stickyHistList { flex: 0 0 240px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
+.stickyHistRow { display: block; width: 100%; text-align: left; padding: 6px 8px; border: 1px solid var(--line); }
+.stickyHistRow.isSelected { border-color: var(--accent); background: var(--accent-subtle); }
+.stickyHistTop { display: flex; gap: 6px; align-items: baseline; font-size: 12.5px; }
+.stickyHistWhen { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.stickyHistTag { font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: #fff; }
+.stickyHistSub { color: var(--muted); font-size: 11.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stickyHistPane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+.stickyHistPaneHead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stickyHistPaneTitle { font-weight: 600; margin-right: auto; }
+
+@media (max-width: 760px) {
+  .shell.stickyOpen,
+  .shell.stickyOpen.panelCollapsed { grid-template-columns: 1fr; }
+  .shell.stickyOpen #stickyDock {
+    position: fixed; top: 0; right: 0; bottom: 0;
+    width: min(92vw, 440px); z-index: 70; border-radius: 12px 0 0 12px;
+  }
+  .stickyResizer { display: none; }
+  .stickyHistCols { flex-direction: column; }
+  .stickyHistList { flex: 0 0 auto; max-height: 30vh; }
+}
