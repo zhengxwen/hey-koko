@@ -1719,7 +1719,8 @@ export async function generateVideo(parsed, model, tabId = state.activeTabId, in
     // steps looks identical on the line to one at 20.
     if (lastData.h3Lora && lastData.h3Recipe) {
       doneLine += `\n${t("msg_h3LoraUsed", { lora: stripModelExt(lastData.h3Lora),
-        steps: lastData.h3Recipe.steps, shiftV: lastData.h3Recipe.shiftVideo,
+        steps: lastData.h3Recipe.steps, sampler: lastData.h3Recipe.sampler || "—",
+        shiftV: lastData.h3Recipe.shiftVideo,
         shiftA: lastData.h3Recipe.shiftAudio }, plang)}`;
     }
     // The anchored frames are context, not output — say so on the line, because the file

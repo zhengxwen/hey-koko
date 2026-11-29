@@ -6050,15 +6050,32 @@ function h3LoraInfo(name) {
   const n = String(name || "").toLowerCase();
   if (!H3_LORA_RE.test(n)) return null;
   const steps = (n.match(/(\d+)\s*step/) || [])[1];
+  const turbo = /turbo|lightx2v|distill/.test(n);
   return {
     // Which weight file it belongs to. null = cannot tell → no guard, no auto-recipe.
     task: /ref2v/.test(n) ? "ref2v" : /fl2v/.test(n) ? "fl2v" : null,
-    turbo: /turbo|lightx2v|distill/.test(n),
+    turbo,
     steps: steps ? Number(steps) : null,
     // ModelTC's spec table: the 768p distillations were trained with shift 6/3, every
     // 544p one with 12/3. Wrong shift is not an error, it is a wasted render.
+    // ⚠️ Version-dependent, and we only have the 4-step file: ModelTC's own example
+    // configs give shifts 6/3 for "…_fl2v_turbo_4step_v1.0_768p…" but 12/3 for
+    // "…_fl2v_turbo_8step_v1.2_768p…" ("eight Euler steps, shifts 12/3"). So an 8-step
+    // 768p adapter would take the wrong shift here. Left alone rather than turned into a
+    // steps threshold on two data points — the sampler table next door was a threshold
+    // once and it encoded something nobody had written down. Revisit WITH the file.
     shiftVideo: /768p/.test(n) ? 6 : 12,
     shiftAudio: 3,
+    // The sampler is part of the same recipe. Every distillation in this line is
+    // Euler-trained and says so: ModelTC's configs set `scheduler_type: "euler"` for the
+    // 4-step LoRA and "eight Euler steps" for the 8-step one, the fusion LoRA's card says
+    // "Use Euler sampling with video flow shift 12 and audio flow shift 3", and the same
+    // page warns "Do not change an Euler-trained adapter to LCM arbitrarily". Without
+    // this the H3 preset's own res_multistep stayed in place and the adapter ran on a
+    // sampler it was not distilled for — silent, like the shift.
+    // Scoped to the distillations: an adapter trained for another sampler (a 6-step LCM
+    // one, say) must not inherit euler, so it gets "" and the preset default stands.
+    sampler: turbo ? "euler" : "",
   };
 }
 
@@ -11428,11 +11445,13 @@ async function generateComfyImage(req, res) {
           // claw back sharpness when the LoRA is used outside its training resolution.
           if (info) {
             if (info.steps && !opts.steps) v.steps = info.steps;
+            if (info.sampler && !opts.sampler) v.sampler = info.sampler;
             if (info.turbo) {
               h3ShiftVideo = info.shiftVideo;
               h3ShiftAudio = info.shiftAudio;
             }
-            h3RecipeUsed = { steps: v.steps, shiftVideo: info.shiftVideo, shiftAudio: info.shiftAudio };
+            h3RecipeUsed = { steps: v.steps, sampler: v.sampler,
+              shiftVideo: info.shiftVideo, shiftAudio: info.shiftAudio };
           }
         }
         // Keyframes ride MiniMaxH3AddGuide, which landed in ComfyUI 0.34.0 — far newer
