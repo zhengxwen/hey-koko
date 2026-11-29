@@ -17,6 +17,10 @@ const {
   precisionOf, precisionBase, pickPrecision, bestTier,
   canonicalModelId, galleryModelId, labelForId, maxSizeForId,
 } = require("./model-names");
+// 10Eros-Max H3 has its own naming rule: its filenames are rewritten faster than its
+// weights change, and four sentinels in THIS file were broken by that. Everything this
+// file used to derive from a 10Eros filename it now asks that rule for.
+const { EROS_H3_RE, erosH3, erosH3Label, erosH3Sampler } = require("./eros-h3");
 const { synthToWav } = require("./tts"); // InfiniteTalk "photo speaks": prompt → local TTS → speech track
 const gallery = require("./gallery"); // every finished artifact is teed to disk before it goes back
 const { tapComfy } = require("./comfy-tap"); // one ws per client id — ComfyUI allows no more
@@ -1004,16 +1008,17 @@ async function music3Companions() {
 // identical architecture, identical companions, identical builder — but its filenames
 // read "10Eros_Max_h3_…" with no "minimax" anywhere, so the original sentinel dropped
 // them on the floor and the weights never reached the dropdown at all.
-// The vendor alternative REQUIRES a following "h3": TenStrip also ships an LTX-2.3
-// 10Eros line, whose filenames carry no "h3" and must keep falling through to the LTX
-// branch below.
+// The 10Eros half is EROS_H3_RE, from that family's own rule rather than spelled here —
+// it has to tell TenStrip's H3 line from their LTX-2.3 one (which must keep falling
+// through to the LTX branch below), and that test has already had to move once, when the
+// v1.0 filenames dropped the "h3" segment. One copy, one place to fix.
 // The "(?!.?image)" carves out MiniMax-H3-Image ("minimax_h3_image_pruned_…"): a
 // separate text-to-image / edit DiT with its own VAE and its own conditioning node
 // (MiniMaxH3ImageConditioning, ComfyUI 0.45). It shares the vendor prefix and the
 // Qwen3-VL-32B text encoder with the video model, but nothing else — matched here it
 // would take the video id, fold into the stock fl2va row as an "int8 variant", and the
 // precision menu could load an image DiT into the video graph.
-const H3_MODEL_RE = /minimax.?h3(?!.?image)|10eros.*h3/i;
+const H3_MODEL_RE = new RegExp(`minimax.?h3(?!.?image)|${EROS_H3_RE.source}`, "i");
 // The TURBO builds are step-distilled into the WEIGHTS — no LoRA involved. That makes
 // them a different sampling recipe (6 steps, not 20), and it makes stacking a turbo
 // LoRA on top a double distillation.
@@ -1031,25 +1036,16 @@ const h3IsTurboWeight = (n) => H3_MODEL_RE.test(n || "") && (/turbo/i.test(n || 
 // here because that is the superset: MiniMaxH3ReferenceToVideo's reference slots are all
 // optional, so a hybrid with nothing attached still runs as plain t2v.
 const H3_HYBRID_RE = /hybrid/i;
-// The beta a 10Eros build was cut from (0 when the filename carries none). TenStrip
-// re-derives the merge between betas and the sampling advice moves with it, so this is
-// identity, not decoration: beta_5 is "built with a different normalization technique",
-// beta_6 is "a built mostly-reference hybrid with a custom turbo" wanting 8-12 steps
-// where beta_5 wants 6-8. Every 10Eros id carries it (see model-names.js) so two betas
-// installed side by side are two pickable rows with two recipes.
-const h3ErosBeta = (n) => Number((String(n || "").match(/beta[-_]?(\d+)/i) || [])[1] || 0);
-// FOURTH spelling of the reference-capability trap, and the first one that is an absence
-// rather than a word. 10Eros's all-mode builds stopped saying "hybrid": beta_5 shipped as
-// "10Eros_Max_h3_TURBO-hybrid_beta5", beta_6 as "10Eros_Max_h3_8stepTURBO_beta6" and
-// "10Eros_Max_FastH3_VSAgates_UNSTABLE_beta6" — yet TenStrip's card calls beta_6 "a built
-// mostly-reference hybrid", so the one build whose whole point is references carries no
-// word any of the tests above can see.
-// The invariant that DOES hold across the line: a build that is genuinely PARTITIONED
-// says so. beta_2 ships "…_ref2va_beta2" and "…_fl2va_beta2"; nothing else names a task.
-// So for 10Eros, no task word means an all-mode build. Scoped to 10Eros deliberately —
-// a stock MiniMax file with no task word is the plain fl2va weight, the opposite reading.
-const H3_TASK_WORD_RE = /ref2va|fl2va/i;
-const h3ErosAllModes = (n) => /10eros/i.test(n || "") && !H3_TASK_WORD_RE.test(n || "");
+// FOURTH spelling of the reference-capability trap, and the first one that was an absence
+// rather than a word: 10Eros's all-mode builds stopped saying "hybrid" (beta_6 shipped as
+// "10Eros_Max_h3_8stepTURBO_beta6", and TenStrip's card calls it "a built mostly-reference
+// hybrid"), so the one build whose whole point is references carried no word any test here
+// could see. The invariant that DOES hold across the line is that a genuinely PARTITIONED
+// build says so — beta_2's "…_ref2va_beta2" / "…_fl2va_beta2" and the v1.0 ref2va cuts are
+// the only ones that name a task — so for 10Eros, no task word means an all-mode build.
+// That reading, the generation, the build suffix and the picker order all live in
+// server/eros-h3.js now; nothing in this file parses a 10Eros filename.
+const h3ErosAllModes = (n) => !!(erosH3(n) || {}).allModes;
 // Third spelling of the same trap: the Ref-Delta line ships the reference capability as a
 // rank-1024 SVD of the ref2va weight delta baked onto the fl2va base, so its filenames say
 // "refdelta" / "Ref-Delta" ("minimax_h3_fused_refdelta_r1024_turbo8_…", xmarre's
@@ -2002,9 +1998,14 @@ function videoRank(n) {
     // downloaded to try is the one that should be on top. The nudge is /10000 so the whole
     // beta ladder still fits between this slot and the next model's rank (6.52x stays
     // below the stock r2v's 6.6) — a coarser step would reorder the two families.
-    if (/10eros/i.test(n)) {
-      const beta = h3ErosBeta(n);
-      return (ref ? 6.62 : 6.52) + (beta ? (99 - Math.min(beta, 99)) / 10000 : 0.0099);
+    const eros = erosH3(n);
+    if (eros) {
+      // erosH3().sort counts UPWARD with the generation (beta5 < beta7 < v1.0), so it is
+      // inverted here: the newest row goes on top, because the build you just downloaded
+      // to try is the one you are looking for. The nudge tops out at ~0.011, which keeps
+      // the whole ladder inside its own slot: the generator builds (6.52x) stay below the
+      // stock r2v at 6.6, and the reference ones (6.62x) below the next model at 6.9.
+      return (ref ? 6.62 : 6.52) + (eros.sort ? (1099 - eros.sort) / 100000 : 0.0099);
     }
     return ref ? 6.6 : 6.5;
   }
@@ -2317,7 +2318,6 @@ async function proxyComfyModels(req, res) {
         // one of four kinds — images or audio alone are equally valid — so unlike the
         // real video-edit models it must not reject a request that brings no clip.
         const task = h3AllModes(n) ? "hybrid (r2v / t2v)" : isRef ? "(r2v)" : "(t2v / i2v)";
-        const erosBeta = h3ErosBeta(n);
         videoModels.push({ name: n, type: vt,
           // A graft must not share the stock weight's label — dedupePrecision keeps them
           // as separate entries (different precisionBase), so identical labels would put
@@ -2326,10 +2326,7 @@ async function proxyComfyModels(req, res) {
           // separate recipes, so the beta has to be in the text or the user cannot tell
           // which row is which. (The picker itself labels from modelMeta → labelForId;
           // this is the fallback label, kept in step with it on purpose.)
-          label: /10eros/i.test(n)
-            ? `10Eros-Max H3${erosBeta ? ` beta${erosBeta}` : ""}${h3IsTurboWeight(n) ? " TURBO" : ""}`
-              + `${/unstable/i.test(n) ? " ⚠ UNSTABLE" : ""} ${task}`
-            : `MiniMax H3 ${task}`,
+          label: erosH3(n) ? erosH3Label(erosH3(n)) : `MiniMax H3 ${task}`,
           // A fused / hybrid weight runs every mode, plain text→video included, so only the
           // stock ref2va partition truly needs a reference (the same rule the handler uses).
           ...(isRef ? { ...(h3AllModes(n) ? {} : { needsImages: 1 }), needsVideo: true, videoOptional: true } : {}) });
@@ -5295,33 +5292,13 @@ function videoPreset(videoType, model, turbo) {
     // turbo weight at 20 steps is not "safer" — it over-denoises past the schedule it was
     // distilled for. (The card also offers an er_sde route with a hand-written 7-step sigma
     // string; core BasicScheduler cannot take one, so that variant is not wired.)
-    // The hybrid builds ship their OWN sampler. TenStrip's card for beta_4: "use
-    // euler/simple 6-8 steps on all modes" — where the beta_2 TURBO recipe was
-    // multires (res_multistep) or er_sde. A sampler is part of a checkpoint's recipe
-    // here, not a user preference, so it is read off the filename like the step count.
-    // beta_5 moved again. Its card lists six working setups and names one as the author's
-    // own: "res_multistep/simple 6-8 steps (my go-to for best motion quality)" — and the
-    // same card now calls beta_3 and beta_4 "corrupted test versions". So euler stays only
-    // on the betas whose card said euler (≤ 4); beta_5 and anything newer or unnumbered
-    // take the current card's go-to, which is also what every non-hybrid H3 runs.
-    // Per-beta sampler, each entry from that beta's own card. This was a threshold
-    // ("<= 4 → euler") until beta_7 went BACK to euler: a threshold encodes "newer means
-    // the newer sampler", which was never what the cards said, and it also quietly moved
-    // beta_2 — whose TURBO card says "multires/simple 6 steps, er_sde/simple 6 steps" —
-    // onto euler. A table says only what is written down:
-    //   beta_2  res_multistep  "For TURBO model use multires/simple 6 steps"
-    //   beta_3/4 euler         "use euler/simple 6-8 steps on all modes" (card now calls
-    //                          both corrupted test versions)
-    //   beta_5  res_multistep  "res_multistep/simple 6-8 steps (my go-to…)"
-    //   beta_6  res_multistep  same go-to; card now says to avoid beta_6 entirely
-    //   beta_7  euler          "for optimal quality Euler/Simple or Er_sde/SGM_uniform
-    //                          are reliable" — euler/simple is the one it names first and
-    //                          the one whose scheduler this preset already runs
-    // A beta nobody has carded yet keeps the family default instead of inheriting
-    // whichever neighbour happens to sit next to it in a comparison.
-    const EROS_SAMPLER = { 2: "res_multistep", 3: "euler", 4: "euler", 5: "res_multistep", 6: "res_multistep", 7: "euler" };
-    const erosBeta = h3ErosBeta(model);
-    return { sampler: EROS_SAMPLER[erosBeta] || "res_multistep",
+    // The hybrid builds ship their OWN sampler, and it has moved with nearly every
+    // generation (beta_4 "use euler/simple 6-8 steps on all modes", beta_5's go-to
+    // res_multistep, beta_7 back to euler, v1.0 to lcm). A sampler is part of a
+    // checkpoint's recipe here, not a user preference, so it is read off the filename
+    // like the step count — by the family's own rule, which carries the quote behind each
+    // entry. "" from it means this is not a 10Eros weight, so the stock H3 default holds.
+    return { sampler: erosH3Sampler(model) || "res_multistep",
       scheduler: "simple", cfg: 1,
       steps: h3IsTurboWeight(model) ? h3TurboSteps(model) : 20, shift: 0,
       width: 864, height: 480, length: 124, fps: 24, fpsFixed: true,

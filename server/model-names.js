@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Xiuwen Zheng
 
+// One family owns its own naming rule — see the header of server/eros-h3.js for why.
+const { EROS_H3_RE, erosH3, erosH3FromId, erosH3Label } = require("./eros-h3");
+
 // MODEL IDENTITY. One canonical, stable, lowercase id per model — the key the gallery
 // records, the `-m/--model` flag accepts, and the picker labels itself from.
 //
@@ -86,12 +89,14 @@ const PRECISION_RE = new RegExp(`(?:^|[_-])(?:pruned_)?(${PRECISION_TOKENS})(?=[
 // this the beta_7 pair cannot both be reached: the bare 37 GiB file would carry no tier,
 // so "auto" would take the int8HQ sibling and NO ⚙ precision setting could ask for the
 // other one — a downloaded weight with no way to select it.
-const EROS_BARE_BF16_RE = /10eros.*h3/i;
+// The set is TenStrip's 10Eros H3 line and only it, which is not a question this module
+// answers any more: that family renames itself often enough to have its own rule, in
+// server/eros-h3.js, and EROS_H3_RE is the sentinel it publishes.
 const PRECISION_RE_G = new RegExp(`(?:^|[_-])(?:pruned_)?(?:${PRECISION_TOKENS})(?=[_.-]|$)`, "ig");
 
 function precisionOf(name) {
   const m = PRECISION_RE.exec(name || "");
-  if (!m) return EROS_BARE_BF16_RE.test(name || "") ? "bf16" : null;
+  if (!m) return EROS_H3_RE.test(name || "") ? "bf16" : null;
   const tok = m[1].toLowerCase();
   if (tok.startsWith("nvfp4")) return "nvfp4";
   if (tok === "mxfp8") return "mxfp8";
@@ -313,18 +318,14 @@ const FILE_ID_RULES = [
   // after the colon states CAPABILITY rather than whatever the file is called this month.
   // A build with no task word is all-mode → ":hybrid", which is also the token /skill's
   // manifest modeRules and the H3 model note match on.
-  [/10eros(?=.*h3)/, (b) => {
-    const beta = (b.match(/beta[-_]?(\d+)/) || [])[1];
-    const v = beta ? `-beta${beta}` : "";
-    const turbo = /turbo|fast.?h3|fastv2|vsa.?gates/.test(b);
-    // The author's own VSA-gated attempt at the Fastv2 target ships marked UNSTABLE
-    // ("multiple issues but looks and sounds perfect at 8 steps"). It gets its own row so
-    // choosing it is deliberate and a gallery entry says which build made the clip.
-    if (/unstable|vsa.?gates/.test(b)) return `10eros-max-h3${v}:hybrid-vsa-unstable`;
-    if (/ref2va/.test(b)) return `10eros-max-h3${v}-r2v${turbo ? ":turbo" : ""}`;
-    if (/fl2va/.test(b)) return `10eros-max-h3${v}-t2v${turbo ? ":turbo" : ""}`;
-    return `10eros-max-h3${v}:hybrid${turbo ? "-turbo" : ""}`;
-  }],
+  // 10Eros-Max — TenStrip's community graft onto H3 (donor character from LTX 2.3 /
+  // Wan 2.2 / Krea 2 grafted into H3's attention layers). Same architecture and the same
+  // builder, so it is NOT a precision variant of the stock weight and gets ids of its
+  // own; TURBO is step-distilled into the checkpoint, which changes the sampling recipe,
+  // so that splits too. All of it — the generation, the partition, the build, the re-cuts
+  // — is read by the family's own rule, because its filenames move faster than its
+  // weights and four sentinels have already been broken by that. One rule, one file.
+  [EROS_H3_RE, (b) => erosH3(b).id],
   [/phantom.*14b/, "phantom-14b"],
   [/phantom/, "phantom-1.3b"],
   [/hunyuan[._-]?3d/, "hunyuan3d-2.1"],
@@ -520,20 +521,10 @@ function galleryModelId(requested, resolved) {
 // Display name for an id (or for a raw name, via its id).
 function labelForId(id) {
   if (ID_LABELS[id]) return ID_LABELS[id];
-  // Versioned 10Eros builds — the id is built from the filename (see FILE_ID_RULES), so
-  // the label is too. This is the text the model picker shows (modelMeta.label), and with
-  // several betas installed it is the only thing telling the rows apart, so it spells out
-  // the beta, the step class and the ⚠ on the author's unstable build.
-  const eros = /^10eros-max-h3(?:-beta(\d+))?(?:-(r2v|t2v))?(?::([a-z0-9-]+))?$/.exec(String(id || ""));
-  if (eros) {
-    const [, beta, task, build = ""] = eros;
-    const out = ["10Eros-Max H3"];
-    if (beta) out.push(`beta${beta}`);
-    if (/turbo/.test(build)) out.push("TURBO");
-    if (/unstable/.test(build)) out.push("VSA ⚠ unstable");
-    out.push(build.startsWith("hybrid") ? "hybrid (all modes)" : task === "r2v" ? "(r2v)" : "(t2v / i2v)");
-    return out.join(" ");
-  }
+  // 10Eros builds: the id is built from the filename by the family's rule, so the label
+  // is built from the id by the same rule. This is the text the model picker shows.
+  const eros = erosH3FromId(id);
+  if (eros) return erosH3Label(eros);
   if (String(id || "").startsWith("ltx2.5-22b:fx-")) {
     const fx = id.slice(14).replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
     return `LTX-2.5 22B ${fx}`;
