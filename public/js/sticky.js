@@ -306,7 +306,9 @@ export async function applyStickyReply(tabOrId, raw, ctx = {}) {
   const ops = opsOf(segs);
   if (!ops.length) {
     if (!ctx.aborted) noteSeenByModel(tab, ctx.seen, []);
-    const claim = !!tab && sentStickies(tab).length > 0 && claimsChange(outsideText(segs));
+    // A reply the backend cut off (error, length, timeout) was stopped before it could
+    // write its tags; its fail note says so, and "I'll write it in:" is no claim then.
+    const claim = !!tab && !ctx.cutOff && sentStickies(tab).length > 0 && claimsChange(outsideText(segs));
     return { content: text, stickyOps: null, stickyClaim: claim };
   }
   const summary = outsideText(segs).replace(/\s+/g, " ").slice(0, 80);

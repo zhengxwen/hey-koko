@@ -6197,6 +6197,7 @@ the new complete text
 text
 </sticky-new>
 - Write Markdown and \`\`\` code blocks directly inside a tag; never wrap a tag in \`\`\`.
+- The tags are plain text in your reply, not a tool or function call: there is no tool for notes.
 - Outside the tags, say in one or two sentences what you changed; never repeat the note's content in your reply.
 - A note marked ai="readonly" may be read but not changed; if the user asks to change it, tell them it is read-only.
 - When the user only asks a question or chats, answer normally and output no tags.`,
@@ -6310,6 +6311,7 @@ text
 正文
 </sticky-new>
 - 标签里直接写 Markdown 和 \`\`\` 代码块，不要再用 \`\`\` 把标签包起来。
+- 这些标签就是回复里的普通文字，不是工具调用或函数调用：便签没有对应的工具。
 - 标签之外只用一两句话说明你改了什么，不要在回复里重复便签的内容。
 - ai="readonly" 的便签只能读不能改；用户要求改它时，告诉用户它是只读的。
 - 用户只是提问或闲聊时，正常回答，不要输出标签。`,
@@ -6422,6 +6424,7 @@ text
 正文
 </sticky-new>
 - 標籤裡直接寫 Markdown 和 \`\`\` 程式碼區塊，不要再用 \`\`\` 把標籤包起來。
+- 這些標籤就是回覆裡的普通文字，不是工具呼叫或函式呼叫：便籤沒有對應的工具。
 - 標籤之外只用一兩句話說明你改了什麼，不要在回覆裡重複便籤的內容。
 - ai="readonly" 的便籤只能讀不能改；使用者要求改它時，告訴使用者它是唯讀的。
 - 使用者只是提問或閒聊時，正常回答，不要輸出標籤。`,

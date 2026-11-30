@@ -191,16 +191,19 @@ export function streamDisplay(text, label) {
 
 // A reply with no ops that still says it changed something: the model narrated an edit
 // it never made. Excludes the honest "it is read-only / I can't".
-const CLAIM_RE = /(已经?(把|将|在|为你|帮你)?.{0,30}(改|换|加|添加|删|更新|调整|替换|写入|写进|翻译|新建|创建|建好|写好|放到|放进)|改好了|更新好了|(写进|写入|写到|存进|存到|放进|放到|记到)了?便签|便签(已经?|都)?(更新|改好|写好)|已經?(把|將|在|為你|幫你)?.{0,30}(改|換|加|添加|刪|更新|調整|替換|寫入|寫進|翻譯|新建|建立|建好|寫好|放到|放進)|(寫進|寫入|寫到|存進|存到|放進|放到|記到)了?便籤|便籤(已經?|都)?(更新|改好|寫好)|I(?:'ve| have) (?:updated|changed|added|replaced|rewritten|edited|created|written)|(?:has|have) been (?:updated|changed|added|created)|(?:put|wrote|written|saved|added|placed) (?:it |this |that |the (?:new |first |updated )?(?:draft|prompt|version) )?(?:in|into|to) the (?:sticky )?note)/i;
+const CLAIM_RE = /(已(?!有|知|是)经?(把|将|在|为你|帮你)?.{0,30}(改|换|加|添加|删|更新|调整|替换|写入|写进|翻译|新建|创建|建好|写好|放到|放进)|改好了|更新好了|(写进|写入|写到|存进|存到|放进|放到|记到)了?便签|便签(已经?|都)?(更新|改好|写好)|已(?!有|知|是)經?(把|將|在|為你|幫你)?.{0,30}(改|換|加|添加|刪|更新|調整|替換|寫入|寫進|翻譯|新建|建立|建好|寫好|放到|放進)|(寫進|寫入|寫到|存進|存到|放進|放到|記到)了?便籤|便籤(已經?|都)?(更新|改好|寫好)|I(?:'ve| have) (?:updated|changed|added|replaced|rewritten|edited|created|written)|(?:has|have) been (?:updated|changed|added|created)|(?:put|wrote|written|saved|added|placed) (?:it |this |that |the (?:new |first |updated )?(?:draft|prompt|version) )?(?:in|into|to) the (?:sticky )?note|(?:draft|prompt|version) is (?:now )?in the (?:sticky )?note|(草稿|提示词|正文|新版|这版)((已经?|都)(写好|改好|更新好|放好|放进去|写进去)|(写好|改好|更新好|放好|放进去|写进去)了)|(放在|写在|存在)了?便签|(草稿|提示詞|正文|新版|這版)((已經?|都)(寫好|改好|更新好|放好|放進去|寫進去)|(寫好|改好|更新好|放好|放進去|寫進去)了)|(放在|寫在|存在)了?便籤)/i;
 const HONEST_RE = /(只读|唯讀|只讀|read-?only|无法修改|無法修改|不能修改|不能改)/i;
 // A promise or a question is not a claim: "没问题的话我就直接写进便签了" (qwen3.8, asking
 // before drafting), "Once you confirm I'll put it in the note". Judged per clause, so
-// "已改好，要不要再加点鸟叫？" still counts for its first clause.
-const NOT_DONE_RE = /(如果|的话|要是|若是|假如|之后|以后|等你|确认后|就会|会把|会帮|我就|就把|就直接|就按|将会|打算|准备|可以把|可以帮|要不要|吗|？|\?|\bif\b|\bwill\b|'ll\b|\bwould\b|\bcan\b|\bonce\b|\bshall\b)/i;
+// "已改好，要不要再加点鸟叫？" still counts for its first clause. "已有" (existing) is not
+// "已" (done): "里面没有任何已有草稿可改" (inkling-2-mini, on an empty note) is no claim.
+// Colons and dashes split clauses too: "没有其他缺口：草稿写好了，放在便签里了" (inkling,
+// which wrote the draft in its hidden thinking) is a claim despite the "没有" before it.
+const NOT_DONE_RE = /(没有|沒有|还没|還沒|尚未|我会|我會|(写好|改好|定好|寫好)后|如果|的话|要是|若是|假如|之后|以后|等你|确认后|就会|会把|会帮|我就|就把|就直接|就按|将会|打算|准备|可以把|可以帮|要不要|吗|？|\?|\bif\b|\bwill\b|'ll\b|\bwould\b|\bcan\b|\bonce\b|\bshall\b)/i;
 export function claimsChange(outside) {
   const s = String(outside || "");
   if (HONEST_RE.test(s)) return false;
-  return s.split(/[。！？!?\n，,；;]+/).some((c) => CLAIM_RE.test(c) && !NOT_DONE_RE.test(c));
+  return s.split(/[。！？!?\n，,；;：:]+|——/).some((c) => CLAIM_RE.test(c) && !NOT_DONE_RE.test(c));
 }
 
 // ── Line diff (Myers, O((N+M)·D)) ─────────────────────────────────────────────────
