@@ -321,6 +321,7 @@ export const state = {
   // under that draft instead of at the end of the conversation, and a stale receipt
   // already sitting there is replaced rather than duplicated. One-shot, same as above.
   dispatchFromMsgId: null,
+  dispatchFromSticky: null,          // ▶ on a sticky note: {id, rev, title} for the receipt (one-shot, like the two above)
   scrollPin: null,                   // when set (resend/edit in place), auto-scroll holds this scrollTop instead of jumping to the bottom
   _pinClearTimer: null,              // delayed release of scrollPin once generation fully ends
   stickToBottom: true,               // streaming auto-scroll only while the user sits near the bottom (so they can scroll up mid-generation)

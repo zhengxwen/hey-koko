@@ -37,8 +37,8 @@ import { parseRemind, addReminder, describeReminder, markActivity } from './proa
 import { activeToolSchemas, executeTool, getToolLabel, searchEngineChoice, toolsActive, toolsSystemHint } from './tools.js';
 import { openInlineEditor } from './inline-editor.js';
 import { refreshTabStickies, stickySystemRules, stickyContextBlock, stickySeen, failedOps, applyStickyReply,
-         stickyStreamDisplay, stickyDisplayText, revertStickyOps, tabStickyIds } from './sticky.js';
-import { renderStickyReceipts, openSaveToNoteMenu, handleStickyCommand, stickyStreamLabel, syncStickyDock, closeStickyDock } from './sticky-dock.js';
+         stickyStreamDisplay, stickyDisplayText, revertStickyOps, tabStickyIds, ensureSkillSticky, endStickyLive } from './sticky.js';
+import { renderStickyReceipts, openSaveToNoteMenu, handleStickyCommand, stickyStreamLabel, syncStickyDock, closeStickyDock, openStickyDock } from './sticky-dock.js';
 import { applyHighlights, captureAnchor, highlightsInSelection, registerHighlightHost, resolveHighlightHost } from './highlight.js';
 
 // ⚙ "Thinking effort" (More options). "" = leave it alone, which is what every model
@@ -1402,6 +1402,15 @@ async function handleSkillCommand(cmd, tab, tabId, rawContent, image, video, at 
   // manifest declared one) rather than guessing.
   const kindClash = composed.kind && superseded.some((g) => g.kind && g.kind !== composed.kind);
   const newTabNote = kindClash ? ` ${getPrompt("skillNewTabHint")}` : "";
+  // The draft lives in a sticky note, not in reply bubbles: one note per guided model,
+  // reused on a later /skill of the same model; a superseded guide's note is muted along
+  // with the fold. If the note cannot be made (server down), the workshop simply falls
+  // back to drafts in the reply, as before.
+  let skillNote = null;
+  try {
+    skillNote = await ensureSkillSticky(tab, modelId, superseded.map((g) => g.model), t("sticky_skillTitle", { model: modelId }));
+    if (skillNote && state.activeTabId === tabId) openStickyDock(skillNote.id);
+  } catch (e) { console.warn("[skill] no sticky note for the draft:", e); }
   const guideMsg = {
     role: "assistant",
     // The model this guide governs + the media kind it writes for, so a later /skill
@@ -1409,6 +1418,7 @@ async function handleSkillCommand(cmd, tab, tabId, rawContent, image, video, at 
     // Guide bubbles from before these fields existed simply won't be folded automatically.
     skillGuide: modelId,
     skillKind: composed.kind || "",
+    ...(skillNote ? { skillSticky: skillNote.id } : {}),
     // Born shortened — see the clamp section. The reader asked to have this guide ON
     // HAND, not to read it: at full height it is thousands of words of instructions for
     // the model and the conversation goes off the screen.
@@ -1418,6 +1428,7 @@ async function handleSkillCommand(cmd, tab, tabId, rawContent, image, video, at 
       // asks for a DURATION and puts `--second` on the dispatch line is instructing the
       // assistant to add a flag /imagine will reject.
       `${getPrompt(SKILL_WRAPPERS[composed.style] || "skillWrapper", modelId, stagedNote, composed.kind || "")}\n\n` +
+      (skillNote ? `${getPrompt("skillStickyNote", skillNote.title, skillNote.id)}\n\n` : "") +
       `<details>\n<summary>${getPrompt("skillGuideSummary")}</summary>\n\n${composed.text}\n\n</details>`,
     timestamp: Date.now(),
   };
@@ -2748,6 +2759,7 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
     }
     setAvatarState("idle");
   } finally {
+    endStickyLive();   // the dock's live view of a note being written ends with the reply
     if (!bg) {
       state.streamingInfo = null;
       setGenerating(false);
@@ -2884,6 +2896,7 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
     const bubble = dom.messagesEl.querySelector('.streaming-bubble');
     if (bubble) bubble.remove();
   } finally {
+    endStickyLive();
     state.streamingInfo = null;
     setGenerating(false);
     state.currentAbortController = null;
@@ -3230,6 +3243,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
   }
 
   if (pending) pending.remove();
+  endStickyLive();
 
   if (genError) {
     if (genError.name !== "AbortError") {
@@ -3713,6 +3727,8 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
   state.foldNextCommandBubble = false;
   const dispatchFromMsgId = state.dispatchFromMsgId;
   state.dispatchFromMsgId = null;
+  const dispatchFromSticky = state.dispatchFromSticky;   // ▶ pressed on a sticky note
+  state.dispatchFromSticky = null;
 
   markActivity();
 
@@ -3892,6 +3908,9 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
     // which attachments produced the clip, one ▼ away. A HAND-TYPED /imagine is never
     // folded — there is no draft above it, so that bubble IS the only record.
     if (foldCommandBubble) { userMessage.folded = true; userMessage.dispatched = true; }
+    // Ran from a sticky note: say which note and which version, since the receipt is
+    // folded and the prompt it ran lives (and keeps changing) in the note.
+    if (foldCommandBubble && dispatchFromSticky) userMessage.fromSticky = dispatchFromSticky;
     // Attached video(s) are the SOURCE for a video-edit model (Bernini / Animate).
     // Several clips can be staged → each runs the workflow once (batch). They ride on
     // the user bubble for display (reusing the generatedVideos field).
@@ -6101,6 +6120,12 @@ export function renderChat() {
         const preview = (message.content || "").length > 80 ? message.content.substring(0, 80) + "..." : (message.content || "");
         toggle.title = ts ? `${ts}\n${preview}` : preview;
       }
+    }
+    if (message.fromSticky && el) {
+      const tag = document.createElement("span");
+      tag.className = "stickyFromTag";
+      tag.textContent = t("sticky_fromNote", { title: message.fromSticky.title || "", rev: message.fromSticky.rev ?? "" });
+      el.appendChild(tag);
     }
     if (message.isTranslating && el) {
       // Show translating state as a side-by-side translation bubble

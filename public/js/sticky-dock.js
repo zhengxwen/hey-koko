@@ -31,6 +31,7 @@ let pendingText = new Map();    // id -> text just committed, shown until the wr
 let conflict = null;            // { id, text } after a save that lost a race
 let lastSig = "";
 const seenRev = new Map();      // id -> rev last shown in the dock (for the ● dot)
+let live = null;                // { id, tag, body, writing } — a reply is writing this note now
 
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 function btn(cls, label, title, onClick) {
@@ -225,15 +226,24 @@ function renderBody(id) {
   body.innerHTML = "";
   if (!n) { body.appendChild(el("p", "stickyEmpty", "…")); return; }
   if (n.missing) { body.appendChild(el("p", "stickyEmpty", t("sticky_missing"))); return; }
-  const text = pendingText.has(id) ? pendingText.get(id) : (n.content || "");
-  const view = el("div", "markdownBody stickyView");
+  // While a reply is REWRITING this note, show the text as it arrives (it is written to
+  // the note only when the reply finishes); an edit just gets the "editing" pill.
+  const liveHere = live && live.id === id;
+  const text = liveHere && live.tag === "sticky-write" ? live.body
+    : pendingText.has(id) ? pendingText.get(id) : (n.content || "");
+  if (liveHere) body.appendChild(el("div", "stickyLivePill", t(live.tag === "sticky-write" ? "sticky_liveWriting" : "sticky_liveEditing")));
+  const view = el("div", "markdownBody stickyView" + (liveHere ? " isLive" : ""));
+  // ▶ on a block in here tells the receipt which note and version it ran (markdown.js).
+  view.dataset.stickyId = id;
+  view.dataset.stickyRev = String(n.rev);
+  view.dataset.stickyTitle = titleOf(n);
   if (text.trim()) {
     view.innerHTML = markdownToHtml(text);
   } else {
     view.appendChild(el("p", "stickyEmpty", t("sticky_emptyNote")));
   }
   view.addEventListener("dblclick", (e) => {
-    if (e.target.closest("button, a, input")) return;
+    if (e.target.closest("button, a, input") || (live && live.id === id)) return;
     startEdit(id);
   });
   body.appendChild(view);
@@ -769,6 +779,19 @@ export function initStickyDock() {
   document.addEventListener("click", (e) => {
     if (openMenu && !openMenu.contains(e.target)) closeMenus();
     if (!els.addMenu.hidden && !els.addMenu.contains(e.target) && !e.target.closest(".stickyAddBtn, .stickyEmptyActions")) closeMenus();
+  });
+  // A reply writing a note: follow it live (sticky.js announces each streamed op).
+  window.addEventListener(S.LIVE_EVENT, (e) => {
+    const d = e.detail || {};
+    if (d.end) { if (live) { live = null; render(); } return; }
+    const tab = getActiveTab();
+    if (!d.id || !S.tabStickyIds(tab).includes(d.id) || (d.tag !== "sticky-write" && d.tag !== "sticky-edit")) return;
+    const first = !live || live.id !== d.id;
+    live = d;
+    if (!isOpen() || (editor && editor.id === d.id)) return;
+    // Bring the note being written to the front (once, not on every token).
+    if (first && activeId(tab) !== d.id) { tab.stickyOpen = d.id; renderChips(tab, S.tabStickyIds(tab)); renderBar(tab, d.id); }
+    renderBody(d.id);
   });
   window.addEventListener(S.STICKY_EVENT, (e) => {
     const id = e.detail?.id;

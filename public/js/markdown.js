@@ -597,12 +597,18 @@ function attachImagineButton(pre) {
     // replacing the one a previous press of this same ▶ left there. renderChat stamps
     // the stable id on every bubble, which is what survives edits/deletions above.
     state.dispatchFromMsgId = btn.closest("[data-msg-id]")?.dataset.msgId || null;
+    // …or it is a sticky note's ▶: the receipt names the note and the version that ran.
+    const noteEl = btn.closest("[data-sticky-id]");
+    state.dispatchFromSticky = noteEl
+      ? { id: noteEl.dataset.stickyId, rev: Number(noteEl.dataset.stickyRev) || 0, title: noteEl.dataset.stickyTitle || "" }
+      : null;
     dom.chatForm.requestSubmit();
     // sendMessage consumes the flag synchronously (the submit handler has no await
     // before it), so this only disarms the case where the handler bailed out early —
     // a stale flag must never fold the user's next hand-typed command.
     state.foldNextCommandBubble = false;
     state.dispatchFromMsgId = null;
+    state.dispatchFromSticky = null;
     dom.messageInput.value = draft;
     dom.messageInput.dispatchEvent(new Event("input", { bubbles: true }));  // autosize + button state
     btn.textContent = "✓";

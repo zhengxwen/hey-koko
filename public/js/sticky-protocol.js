@@ -38,11 +38,19 @@ export function parseStickyText(text) {
   let pos = 0, m;
   while ((m = open.exec(src))) {
     const tag = m[1];
+    // A tag NAMED in prose is not a tag: "I put it in with `<sticky-write>`" (qwen3.8
+    // does this) would otherwise open an op that swallows the reply up to some later
+    // closing tag, or runs to the end as "unfinished". Skip a tag written inside inline
+    // code (a backtick right before it), and a mid-line write/edit/note tag that carries
+    // no id — a real op always names its note, and almost always starts its own line.
+    const lineStart = /(^|\n)[ \t]*$/.test(src.slice(Math.max(0, m.index - 200), m.index));
+    const attrs0 = parseAttrs(m[2]);
+    if (src[m.index - 1] === "`" || (!lineStart && tag !== "sticky-new" && !attrs0.id)) continue;
     const closeRe = new RegExp(`</\\s*${tag.replace("-", "[-_]")}\\s*>`, "g");
     closeRe.lastIndex = open.lastIndex;
     const cm = closeRe.exec(src);
     if (m.index > pos) segs.push({ kind: "text", text: src.slice(pos, m.index) });
-    const attrs = parseAttrs(m[2]);
+    const attrs = attrs0;
     if (!cm) {
       segs.push({ kind: "op", tag, attrs, openTag: m[0], body: trimBody(src.slice(open.lastIndex)), incomplete: true, raw: src.slice(m.index) });
       pos = src.length;
@@ -183,11 +191,16 @@ export function streamDisplay(text, label) {
 
 // A reply with no ops that still says it changed something: the model narrated an edit
 // it never made. Excludes the honest "it is read-only / I can't".
-const CLAIM_RE = /(已经?(把|将|在|为你|帮你)?.{0,30}(改|换|加|添加|删|更新|调整|替换|写入|翻译|新建|创建|建好|写好|放到|放进)|改好了|更新好了|已經?(把|將|在|為你|幫你)?.{0,30}(改|換|加|添加|刪|更新|調整|替換|寫入|翻譯|新建|建立|建好|寫好|放到|放進)|I(?:'ve| have) (?:updated|changed|added|replaced|rewritten|edited|created|written)|(?:has|have) been (?:updated|changed|added|created))/i;
+const CLAIM_RE = /(已经?(把|将|在|为你|帮你)?.{0,30}(改|换|加|添加|删|更新|调整|替换|写入|写进|翻译|新建|创建|建好|写好|放到|放进)|改好了|更新好了|(写进|写入|写到|存进|存到|放进|放到|记到)了?便签|便签(已经?|都)?(更新|改好|写好)|已經?(把|將|在|為你|幫你)?.{0,30}(改|換|加|添加|刪|更新|調整|替換|寫入|寫進|翻譯|新建|建立|建好|寫好|放到|放進)|(寫進|寫入|寫到|存進|存到|放進|放到|記到)了?便籤|便籤(已經?|都)?(更新|改好|寫好)|I(?:'ve| have) (?:updated|changed|added|replaced|rewritten|edited|created|written)|(?:has|have) been (?:updated|changed|added|created)|(?:put|wrote|written|saved|added|placed) (?:it |this |that |the (?:new |first |updated )?(?:draft|prompt|version) )?(?:in|into|to) the (?:sticky )?note)/i;
 const HONEST_RE = /(只读|唯讀|只讀|read-?only|无法修改|無法修改|不能修改|不能改)/i;
+// A promise or a question is not a claim: "没问题的话我就直接写进便签了" (qwen3.8, asking
+// before drafting), "Once you confirm I'll put it in the note". Judged per clause, so
+// "已改好，要不要再加点鸟叫？" still counts for its first clause.
+const NOT_DONE_RE = /(如果|的话|要是|若是|假如|之后|以后|等你|确认后|就会|会把|会帮|我就|就把|就直接|就按|将会|打算|准备|可以把|可以帮|要不要|吗|？|\?|\bif\b|\bwill\b|'ll\b|\bwould\b|\bcan\b|\bonce\b|\bshall\b)/i;
 export function claimsChange(outside) {
   const s = String(outside || "");
-  return CLAIM_RE.test(s) && !HONEST_RE.test(s);
+  if (HONEST_RE.test(s)) return false;
+  return s.split(/[。！？!?\n，,；;]+/).some((c) => CLAIM_RE.test(c) && !NOT_DONE_RE.test(c));
 }
 
 // ── Line diff (Myers, O((N+M)·D)) ─────────────────────────────────────────────────

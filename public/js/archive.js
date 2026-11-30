@@ -158,6 +158,7 @@ export function initArchive() {
       if (msg.replyModel) m.replyModel = msg.replyModel;             // which model wrote it
       if (msg.stickyOps?.length) m.stickyOps = msg.stickyOps;        // sticky-note receipts
       if (msg.stickyClaim) m.stickyClaim = true;
+      if (msg.fromSticky) m.fromSticky = msg.fromSticky;
       // User text highlights / annotations — round-trip so retrieval restores them.
       if (msg.highlights && msg.highlights.length) m.highlights = msg.highlights;
       return m;

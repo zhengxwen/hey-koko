@@ -281,6 +281,7 @@ function saveChatMessage(message) {
   // didn't" flag. The notes' text itself lives on disk (server/stickies.js).
   if (message.stickyOps?.length) stored.stickyOps = message.stickyOps;
   if (message.stickyClaim) stored.stickyClaim = true;
+  if (message.fromSticky) stored.fromSticky = message.fromSticky;   // ▶ ran from this note/version
   // A background-job placeholder must survive a reload as a placeholder (not a blank
   // bubble): persist its id (the job's reattach anchor) + the placeholder fields so
   // restoreBgJobsOnLoad can re-link the job and renderChat re-renders the placeholder.

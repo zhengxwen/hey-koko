@@ -2042,6 +2042,10 @@ const UI = {
     sticky_exportHeading: "Sticky notes",
     ctx_meterSticky: "· 🗒️ ${n} ~${tok}",
     ctx_meterStickyTip: "Sticky notes sent with every message: ${n} (about ${tok} tokens each time)",
+    sticky_skillTitle: "${model} prompt",
+    sticky_fromNote: "▶ from «${title}» v${rev}",
+    sticky_liveWriting: "AI is writing…",
+    sticky_liveEditing: "AI is editing…",
   },
   zh: {
     panelTab_basic: "基本设定",
@@ -4065,6 +4069,10 @@ const UI = {
     sticky_exportHeading: "便签",
     ctx_meterSticky: "· 🗒️ ${n} ~${tok}",
     ctx_meterStickyTip: "每条消息都会带上的便签：${n} 张（每次约 ${tok} token）",
+    sticky_skillTitle: "${model} 提示词",
+    sticky_fromNote: "▶ 来自《${title}》v${rev}",
+    sticky_liveWriting: "AI 正在写…",
+    sticky_liveEditing: "AI 正在修改…",
   },
   "zh-Hant": {
     panelTab_basic: "基本設定",
@@ -6088,6 +6096,10 @@ const UI = {
     sticky_exportHeading: "便籤",
     ctx_meterSticky: "· 🗒️ ${n} ~${tok}",
     ctx_meterStickyTip: "每則訊息都會帶上的便籤：${n} 張（每次約 ${tok} token）",
+    sticky_skillTitle: "${model} 提示詞",
+    sticky_fromNote: "▶ 來自《${title}》v${rev}",
+    sticky_liveWriting: "AI 正在寫…",
+    sticky_liveEditing: "AI 正在修改…",
   },
 };
 
@@ -6206,6 +6218,8 @@ text
     stickyFail_incomplete: "the tag was never closed, so nothing was written",
     stickyChangedNote: (title, from, to, diff) => `(The note "${title}" was changed outside your replies since you last saw it (v${from} → v${to}). Those changes are intentional — build on them, do not undo them.${diff ? `\nChanged lines (- removed, + added):\n${diff}` : ""})`,
     stickyChangedMore: (n) => `… and ${n} more changed lines`,
+    // /skill with a sticky note (sticky.js ensureSkillSticky): where the draft lives.
+    skillStickyNote: (title, id) => `[WHERE THE DRAFT LIVES: this conversation has a sticky note for it, "${title}" (id ${id}). Keep the CURRENT complete draft there and only there: the note's whole content is that one \`\`\`imagine block, written exactly as described above (dispatch line first). Write it with the sticky-note tags — <sticky-write> for a new version, <sticky-edit> for a small change — and never paste the draft into your reply: the reply only says what you changed, or asks what you still need to know. The user starts the render with ▶ on the note.]`,
   },
   zh: {
     personaSuffix: "你可以像亲密伴侣一样温柔、自然地回应，但要清楚自己是 AI。",
@@ -6317,6 +6331,7 @@ text
     stickyFail_incomplete: "标签没有写完，什么都没写入",
     stickyChangedNote: (title, from, to, diff) => `（便签《${title}》在你上次看到之后被改过（v${from} → v${to}），不是你改的。这些改动是有意的——在它们的基础上继续，不要改回去。${diff ? `\n改动的行（- 删除，+ 新增）：\n${diff}` : ""}）`,
     stickyChangedMore: (n) => `……还有 ${n} 行改动`,
+    skillStickyNote: (title, id) => `【草稿放在哪里：本对话为这份提示词准备了一张便签「${title}」（id ${id}）。当前的完整草稿只放在这张便签里：便签的全部内容就是那【一个】\`\`\`imagine 代码块，写法完全按上面的要求（第一行是派发行）。用便签标签写入——出新版本用 <sticky-write>，小改用 <sticky-edit>——绝不要把草稿贴进回复：回复里只说你改了什么，或者问你还需要知道的信息。用户会在便签上按 ▶ 开跑。】`,
   },
   "zh-Hant": {
     personaSuffix: "你可以像親密伴侶一樣溫柔、自然地回應，但要清楚自己是 AI。",
@@ -6428,6 +6443,7 @@ text
     stickyFail_incomplete: "標籤沒有寫完，什麼都沒寫入",
     stickyChangedNote: (title, from, to, diff) => `（便籤《${title}》在你上次看到之後被改過（v${from} → v${to}），不是你改的。這些改動是有意的——在它們的基礎上繼續，不要改回去。${diff ? `\n改動的行（- 刪除，+ 新增）：\n${diff}` : ""}）`,
     stickyChangedMore: (n) => `……還有 ${n} 行改動`,
+    skillStickyNote: (title, id) => `【草稿放在哪裡：本對話為這份提示詞準備了一張便籤「${title}」（id ${id}）。目前的完整草稿只放在這張便籤裡：便籤的全部內容就是那【一個】\`\`\`imagine 程式碼區塊，寫法完全按上面的要求（第一行是派發行）。用便籤標籤寫入——出新版本用 <sticky-write>，小改用 <sticky-edit>——絕不要把草稿貼進回覆：回覆裡只說你改了什麼，或者問你還需要知道的資訊。使用者會在便籤上按 ▶ 開跑。】`,
   },
 };
 

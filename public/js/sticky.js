@@ -252,10 +252,30 @@ export function failedOps(msg) {
 
 const titleFor = (seg) => (seg.tag === "sticky-new" ? seg.attrs.title : cache.get(seg.attrs.id)?.title) || seg.attrs.id || "";
 
-// For a reply still streaming: tags become one-line markers.
+// For a reply still streaming: tags become one-line markers. As a side effect the
+// op being written right now is announced (LIVE_EVENT) so the dock can show the note
+// filling in as the model types it.
+export const LIVE_EVENT = "hk-sticky-live";
+let liveKey = "";
 export function stickyStreamDisplay(text, labels) {
   if (!text || !/<s/.test(text)) return text;
+  const segs = parseStickyText(text);
+  const last = [...segs].reverse().find((sg) => sg.kind === "op" && sg.tag !== "sticky-note");
+  if (last) {
+    const key = `${last.tag}|${last.attrs.id || ""}|${last.body.length}|${!!last.incomplete}`;
+    if (key !== liveKey) {
+      liveKey = key;
+      window.dispatchEvent(new CustomEvent(LIVE_EVENT, { detail: {
+        id: last.attrs.id || null, tag: last.tag, body: last.body, writing: !!last.incomplete } }));
+    }
+  }
   return streamDisplay(text, (seg) => labels(seg, titleFor(seg)));
+}
+// The reply is over (applied, stopped, or failed): no op is being written any more.
+export function endStickyLive() {
+  if (!liveKey) return;
+  liveKey = "";
+  window.dispatchEvent(new CustomEvent(LIVE_EVENT, { detail: { end: true } }));
 }
 
 // For a stored reply: the words around the tags (receipts are rendered separately).
@@ -279,6 +299,7 @@ const firstHeading = (s) => (String(s).match(/^\s*#{1,6}\s+(.+)$/m)?.[1] || "").
 // { content, stickyOps, stickyClaim }. `ctx`: { seen, model, aborted, cutOff }.
 // A Stop or a cut-off writes NOTHING — a rewrite half written would truncate the note.
 export async function applyStickyReply(tabOrId, raw, ctx = {}) {
+  endStickyLive();
   const tab = tabOf(tabOrId);
   const text = String(raw || "");
   const segs = parseStickyText(text);
@@ -482,4 +503,26 @@ export async function importStickies(list) {
     if (r.ok) { remember(r.data.note); map.set(n.id, r.data.note.id); }
   }
   return map;
+}
+
+// ── /skill: the prompt workshop's draft lives in a note ─────────────────────────
+
+// The note a /skill guide drafts into: one per guided model per tab (reused when the
+// same model's guide is loaded again, so a re-/skill keeps the draft). Guides that a new
+// one supersedes are folded out of context by /skill; their notes are muted to match —
+// the same "out of the model's view, one click to bring back" — so the model is never
+// shown two drafts for two models and asked to keep one of them current.
+export async function ensureSkillSticky(tab, modelId, retiredModels, title) {
+  if (!tab || !modelId) return null;
+  const map = { ...(tab.stickySkill || {}) };
+  for (const m of retiredModels || []) {
+    if (m && m !== modelId && map[m] && tabStickyIds(tab).includes(map[m])) setStickyMuted(tab, map[m], true, { quiet: true });
+  }
+  let note = map[modelId] ? await fetchSticky(map[modelId]) : null;
+  if (!note || note.missing || note.deleted) note = await createSticky({ title, content: "", actor: "user", tabId: tab.id });
+  map[modelId] = note.id;
+  tab.stickySkill = map;
+  attachSticky(tab, note.id);
+  if (isStickyMuted(tab, note.id)) setStickyMuted(tab, note.id, false);
+  return note;
 }
