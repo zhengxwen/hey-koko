@@ -9,7 +9,7 @@
 import { getActiveTab, getTab, switchTab } from './tabs.js';
 import { saveTabs } from './settings.js';
 import { t, getUILanguage } from './i18n.js';
-import { markdownToHtml, addBlockCopyButtons, highlightCodeBlocks, renderMermaidDiagrams } from './markdown.js';
+import { markdownToHtml, addBlockCopyButtons, highlightCodeBlocks, renderMermaidDiagrams, setBlockNoteHandler } from './markdown.js';
 import { escapeHtml, formatTimestamp } from './utils.js';
 import { openInlineEditor } from './inline-editor.js';
 import * as S from './sticky.js';
@@ -148,6 +148,11 @@ function renderChips(tab, ids) {
     chip.textContent = n && !n.missing ? titleOf(n) : "…";
     const unseen = n && !n.missing && n.lastActor === "model" && seenRev.has(id) && (seenRev.get(id) < n.rev);
     if (unseen && id !== active) chip.appendChild(el("span", "stickyDot", "●"));
+    if (S.isStickyMuted(tab, id)) {
+      chip.classList.add("isMuted");
+      chip.title = `${chip.title} — ${t("sticky_mutedChip")}`;
+      chip.appendChild(el("span", "stickyMutedTag", "🙈"));
+    }
     chip.addEventListener("click", () => { tab.stickyOpen = id; saveTabs(); render(); });
     chip.addEventListener("dblclick", () => startRename(id, chip));
     box.appendChild(chip);
@@ -183,6 +188,9 @@ function renderBar(tab, id) {
     t(n.aiWritable === false ? "sticky_lockOn" : "sticky_lockOff"),
     () => S.patchSticky(id, { aiWritable: n.aiWritable === false }).catch(() => {}));
   tools.appendChild(lock);
+  const muted = S.isStickyMuted(tab, id);
+  tools.appendChild(btn(muted ? "isOn" : "", muted ? "🙈" : "👁", t(muted ? "sticky_muteOff" : "sticky_muteOn"),
+    () => S.setStickyMuted(tab, id, !muted)));
   tools.appendChild(btn("", "⋯", t("sticky_more"), (e) => openMoreMenu(id, e.currentTarget)));
   bar.appendChild(tools);
 }
@@ -371,28 +379,40 @@ async function toggleAddMenu(force) {
   menu.hidden = false;
   menu.innerHTML = "";
   menu.appendChild(btn("stickyPrimary stickyMenuNew", t("sticky_new"), null, () => { closeMenus(); newNote(); }));
+  const tools = el("div", "stickyPickTools");
   const search = el("input", "stickySearch");
   search.type = "search";
   search.placeholder = t("sticky_searchPlaceholder");
-  menu.appendChild(search);
+  // Deleted notes are kept (soft delete): this switch lists them, and picking one
+  // restores it and attaches it here.
+  let showDeleted = false;
+  const delBtn = btn("", `🗑 ${t("sticky_showDeleted")}`, t("sticky_showDeletedTip"), () => {
+    showDeleted = !showDeleted;
+    delBtn.classList.toggle("isOn", showDeleted);
+    fill();
+  });
+  tools.append(search, delBtn);
+  menu.appendChild(tools);
   const list = el("div", "stickyPickList");
   menu.appendChild(list);
   const fill = async () => {
     const tab = getActiveTab();
     const have = new Set(S.tabStickyIds(tab));
-    const all = (await S.listStickies(search.value.trim())).filter((n) => !have.has(n.id));
+    const all = (await S.listStickies(search.value.trim(), { deleted: showDeleted }))
+      .filter((n) => !have.has(n.id) && (!showDeleted || n.deleted));
     list.innerHTML = "";
-    if (!all.length) { list.appendChild(el("div", "stickyEmpty", t("sticky_noOthers"))); return; }
+    if (!all.length) { list.appendChild(el("div", "stickyEmpty", t(showDeleted ? "sticky_noDeleted" : "sticky_noOthers"))); return; }
     for (const n of all.slice(0, 50)) {
-      const row = btn("stickyPickRow", "", null, async () => {
+      const row = btn(`stickyPickRow ${n.deleted ? "isDeleted" : ""}`.trim(), "", n.deleted ? t("sticky_restoreAttach") : null, async () => {
         closeMenus();
+        if (n.deleted) await S.patchSticky(n.id, { deleted: false });
         await S.fetchStickies([n.id]);
         S.attachSticky(getActiveTab(), n.id);
         setOpen(true);
         render(true);
       });
       row.appendChild(el("span", "stickyPickTitle", titleOf(n)));
-      row.appendChild(el("span", "stickyPickMeta", `v${n.rev} · ${ago(n.updatedAt)}`));
+      row.appendChild(el("span", "stickyPickMeta", `${n.deleted ? `${t("sticky_deletedTag")} · ` : ""}v${n.rev} · ${ago(n.updatedAt)}`));
       list.appendChild(row);
     }
   };
@@ -632,10 +652,17 @@ export function openSaveToNoteMenu(anchor, index) {
   const tab = getActiveTab();
   const msg = tab?.messages?.[index];
   if (!msg) return;
-  const text = S.stickyDisplayText(msg.content || "").trim();
-  if (!text) return;
-  // Title: the reply's first heading, else its first line, shortened.
-  const title = (text.match(/^\s*#{1,6}\s+(.+)$/m)?.[1] || text.split("\n").find((l) => l.trim()) || "")
+  openSaveTextMenu(anchor, S.stickyDisplayText(msg.content || "").trim());
+}
+
+// New note / append / replace with `text` — for a whole reply or one code block.
+export function openSaveTextMenu(anchor, text) {
+  const tab = getActiveTab();
+  if (!tab || !text) return;
+  // Title: the text's first heading, else its first line (a code block: its first code
+  // line), shortened.
+  const lines = text.split("\n").filter((l) => l.trim() && !/^\s*```/.test(l));
+  const title = (text.match(/^\s*#{1,6}\s+(.+)$/m)?.[1] || lines[0] || "")
     .replace(/[*_`#>]/g, "").trim().slice(0, 40);
   const items = [{ label: t("sticky_saveNew"), run: async () => {
     const n = await S.createSticky({ title, content: text, actor: "user", tabId: tab.id });
@@ -751,6 +778,8 @@ export function initStickyDock() {
     if (!isOpen() && S.getSticky(id)?.lastActor === "model" && S.getSticky(id)?.revs === 1) { setOpen(true); }
     render();
   });
+  S.connectStickyEvents();
+  setBlockNoteHandler(({ text, anchor }) => openSaveTextMenu(anchor, text));
   window.addEventListener("focus", () => {
     const ids = S.tabStickyIds(getActiveTab());
     if (ids.length && isOpen()) S.fetchStickies(ids).catch(() => {});

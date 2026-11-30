@@ -60,6 +60,17 @@ export function parseStickyText(text) {
 export const opsOf = (segs) => segs.filter((s) => s.kind === "op" && s.tag !== "sticky-note");
 export const hasStickyTags = (text) => /<sticky-(write|edit|new|note)\b/.test(String(text || ""));
 
+// The words a reader should see for a stored reply (export, translation, library…):
+// tags out, a quoted note's text kept.
+export const visibleText = (text) => (hasStickyTags(text) ? outsideText(parseStickyText(text)) : String(text ?? ""));
+
+// The same rough token count buildMessages budgets with (CJK ≈ 1/char, else 4 chars).
+export function estimateTokens(s) {
+  s = String(s || "");
+  const cjk = (s.match(/[\u2E80-\uFFFD]/g) || []).length;
+  return Math.ceil(cjk + (s.length - cjk) / 4);
+}
+
 // A model that wrapped a tag in a ``` fence anyway leaves an empty fence behind.
 const EMPTY_FENCE = /```[\w-]*[ \t]*\r?\n\s*```/g;
 

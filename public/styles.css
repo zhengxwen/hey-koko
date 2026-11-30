@@ -9776,7 +9776,8 @@ body.isResizingComposer {
   .message .messageLockToggle:not(.isLocked) { opacity: 0.55; }
   .message > .messageMoreToggle { opacity: 0.75; }
   .mdBlockWrap .mdCopyBtn:not(.isCopied),
-  .mdBlockWrap .mdImagineBtn { opacity: 0.75; }
+  .mdBlockWrap .mdImagineBtn,
+  .mdBlockWrap .mdNoteBtn { opacity: 0.75; }
   .message .messageActions { opacity: 1; }
   .imageWrapper .mediaRateBtn,
   .imageWrapper .mediaGalleryBtn,
@@ -10008,3 +10009,27 @@ body.isResizingComposer {
   .stickyHistCols { flex-direction: column; }
   .stickyHistList { flex: 0 0 auto; max-height: 30vh; }
 }
+
+/* 🗒️ on a chat code block (markdown.js): save the block to a sticky note. Same chip as
+   ▶/📋; one slot further left when ▶ is there too. */
+.mdNoteBtn {
+  position: absolute; top: 6px; right: 38px;
+  min-width: 0; min-height: 0; width: 26px; height: 26px; padding: 0;
+  display: grid; place-items: center;
+  border: none; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35); color: #fff;
+  font-size: 12px; line-height: 1; cursor: pointer;
+  opacity: 0; transition: opacity 0.15s ease, background 0.15s ease; z-index: 2;
+}
+.mdImagineBtn ~ .mdNoteBtn { right: 70px; }
+.mdBlockWrap:hover .mdNoteBtn { opacity: 0.75; }
+.mdNoteBtn:hover { opacity: 1; background: rgba(0, 0, 0, 0.6); }
+
+/* A note attached "for me only": not sent to the AI. */
+.stickyChip.isMuted { opacity: 0.65; border-style: dashed; }
+.stickyChip.isActive.isMuted { opacity: 0.8; }
+.stickyMutedTag { font-size: 10px; margin-left: 4px; }
+.stickyPickTools { display: flex; gap: 6px; align-items: center; }
+.stickyPickTools .stickySearch { flex: 1; }
+.stickyPickRow.isDeleted .stickyPickTitle { text-decoration: line-through; opacity: 0.7; }
+

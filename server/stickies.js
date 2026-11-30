@@ -36,6 +36,13 @@ const cache = new Map();
 let scanned = false;
 // id -> promise chain, so two writes to one note never interleave.
 const queues = new Map();
+// Open /api/stickies/events streams: every other window (another browser, the iPad)
+// hears about a change the moment it lands instead of on its next focus.
+const listeners = new Set();
+function broadcast(entry, kind) {
+  const line = `data: ${JSON.stringify({ id: entry.meta.id, rev: entry.head.rev, kind })}\n\n`;
+  for (const res of listeners) { try { res.write(line); } catch { listeners.delete(res); } }
+}
 
 function serial(id, fn) {
   const prev = queues.get(id) || Promise.resolve();
@@ -176,6 +183,33 @@ function restoreNote(entry, body) {
   return {};
 }
 
+// A note carried in from an exported conversation, with its whole ledger so the
+// receipts in the imported bubbles (v4 → v5, Diff, Undo) still point at real revisions.
+// Same id already here with the same current text → it IS this note: reuse it. Same id
+// with different text (diverged elsewhere) → a new id with the imported ledger; the
+// caller remaps. Unknown id → recreated under that id.
+function importNote(body) {
+  const revs = Array.isArray(body.revs) ? body.revs.filter((r) => r && Number.isInteger(r.rev) && r.rev > 0 && typeof r.content === "string") : [];
+  if (!revs.length) throw Object.assign(new Error("revs required"), { status: 400 });
+  revs.sort((a, b) => a.rev - b.rev);
+  for (let i = 1; i < revs.length; i++) if (revs[i].rev <= revs[i - 1].rev) throw Object.assign(new Error("revs must increase"), { status: 400 });
+  if (revs.some((r) => r.content.length > MAX_CONTENT)) throw Object.assign(new Error("content too large"), { status: 413 });
+  const wanted = typeof body.id === "string" && ID_RE.test(body.id) ? body.id : null;
+  const existing = wanted ? load(wanted) : null;
+  if (existing && existing.head.content === revs[revs.length - 1].content) return { entry: existing, reused: true };
+  const id = wanted && !existing ? wanted : newId();
+  fs.mkdirSync(noteDir(id), { recursive: true });
+  const meta = { id, title: cleanTitle(body.title), createdAt: revs[0].ts || Date.now(), aiWritable: body.aiWritable !== false, deleted: false };
+  writeJsonAtomic(metaFile(id), meta);
+  const lines = revs.map((r) => {
+    const prov = provenance(r);
+    return JSON.stringify({ rev: r.rev, ts: Number.isFinite(r.ts) ? r.ts : Date.now(), ...prov, content: r.content });
+  });
+  fs.writeFileSync(historyFile(id), lines.join("\n") + "\n");
+  cache.delete(id);
+  return { entry: load(id), reused: false };
+}
+
 function patchMeta(entry, body) {
   const meta = { ...entry.meta };
   if (body.title !== undefined) meta.title = cleanTitle(body.title);
@@ -225,9 +259,32 @@ function handle(req, res) {
     return true;
   }
 
+  // GET /api/stickies/events → SSE: {id, rev, kind} for every change, from any window.
+  if (id === "events" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive" });
+    res.write("retry: 3000\n\n");
+    listeners.add(res);
+    const ka = setInterval(() => { try { res.write(": ka\n\n"); } catch {} }, 25000);
+    // On `res`, not `req`: see the Node req-close note in the project memory.
+    res.on("close", () => { clearInterval(ka); listeners.delete(res); });
+    return true;
+  }
+
+  // POST /api/stickies/import → { note, reused } (see importNote)
+  if (id === "import" && req.method === "POST") {
+    readBody(req)
+      .then((body) => {
+        const r = importNote(body);
+        if (!r.reused) broadcast(r.entry, "write");
+        sendJson(res, 200, { note: publicNote(r.entry), reused: r.reused });
+      })
+      .catch((e) => fail(res, e));
+    return true;
+  }
+
   if (!id && req.method === "POST") {
     readBody(req)
-      .then((body) => { const e = createNote(body); sendJson(res, 200, { note: publicNote(e) }); })
+      .then((body) => { const e = createNote(body); broadcast(e, "write"); sendJson(res, 200, { note: publicNote(e) }); })
       .catch((e) => fail(res, e));
     return true;
   }
@@ -250,6 +307,15 @@ function handle(req, res) {
     return true;
   }
 
+  // GET /api/stickies/:id/export → the note and its whole ledger (content included)
+  if (sub === "export" && req.method === "GET") {
+    const e = load(id);
+    if (!e) { sendJson(res, 404, { error: "not found" }); return true; }
+    const { content, ...meta } = publicNote(e);
+    sendJson(res, 200, { note: meta, revs: readHistory(id) });
+    return true;
+  }
+
   // GET /api/stickies/:id/rev/:n → one revision with content
   if (sub === "rev" && req.method === "GET") {
     const n = Number(parts[4]);
@@ -264,16 +330,19 @@ function handle(req, res) {
       .then((body) => serial(id, () => {
         const e = load(id);
         if (!e) { sendJson(res, 404, { error: "not found" }); return; }
+        const before = e.head.rev;
         const r = fn(e, body) || {};
-        if (r.conflict) sendJson(res, 409, { error: "conflict", note: publicNote(e) });
-        else sendJson(res, 200, { note: publicNote(e), ...(r.unchanged ? { unchanged: true } : {}) });
+        if (r.conflict) { sendJson(res, 409, { error: "conflict", note: publicNote(e) }); return; }
+        if (e.head.rev !== before) broadcast(e, "write");
+        else if (r.meta) broadcast(e, "meta");
+        sendJson(res, 200, { note: publicNote(e), ...(r.unchanged ? { unchanged: true } : {}) });
       }))
       .catch((e) => fail(res, e));
     return true;
   };
 
   if (!sub && req.method === "PUT") return mutate(writeNote);
-  if (!sub && req.method === "PATCH") return mutate((e, body) => { patchMeta(e, body); });
+  if (!sub && req.method === "PATCH") return mutate((e, body) => { patchMeta(e, body); return { meta: true }; });
   if (sub === "restore" && req.method === "POST") return mutate(restoreNote);
 
   sendJson(res, 405, { error: "method not allowed" });

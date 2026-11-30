@@ -19,6 +19,8 @@ import { setDeps as voiceGenSetDeps } from './voice-gen.js';
 import { setRenderChat as translateSetRenderChat, stopTranslation } from './translate.js';
 import { renderChat, sendMessage, setGenerating, regenerateReply, analyzeMedia, generateProactiveReply, markStopping, showSendError, initHighlightUI, retryReplyAt } from './chat.js';
 import { initStickyDock, setStickyDockDeps, relocalizeStickyDock } from './sticky-dock.js';
+import { exportStickies, importStickies, stickyNotesForExport } from './sticky.js';
+import { visibleText } from './sticky-protocol.js';
 import { setDeps as urlFetchSetDeps, handleUrlCommand, handleMultiUrlCommand } from './url-fetch.js';
 import { setToolCmdDeps } from './tool-cmd.js';
 import { openToolsDialog, refreshToolsConfigBtn } from './tools-dialog.js';
@@ -1333,7 +1335,7 @@ function downloadBlob(filename, content, mime) {
   URL.revokeObjectURL(url);
 }
 
-function exportJson(tab) {
+async function exportJson(tab) {
   const messages = tab.messages.map((msg) => {
     const m = { ...msg };
     // `id` is an internal runtime key (DOM diffing / upsert-by-id) with no meaning in
@@ -1361,11 +1363,18 @@ function exportJson(tab) {
   const cp = getCustomPreset(tab.personality);
   const payload = { title: tab.title, personality: cp ? cp.name : tab.personality };
   payload.messages = messages;
+  // Sticky notes travel WITH their whole ledgers, so the receipts in the bubbles (v4 →
+  // v5, Diff, Undo) still work wherever the file is imported.
+  if (Array.isArray(tab.stickyIds) && tab.stickyIds.length) {
+    payload.stickyIds = tab.stickyIds;
+    if (tab.stickyMuted?.length) payload.stickyMuted = tab.stickyMuted;
+    payload.stickies = await exportStickies(tab.stickyIds);
+  }
   const data = JSON.stringify(payload, null, 2);
   downloadBlob(`${tab.title || t("msg_defaultChatTitle")}.json`, data, "application/json");
 }
 
-function exportMarkdown(tab) {
+function exportMarkdown(tab, notes = []) {
   const { you, ai } = exportNames();
   const lines = [`# ${tab.title || t("msg_defaultChatTitle")}`, "", `*${exportTimeStr(Date.now())} · ${you} & ${ai}*`, ""];
   for (const m of tab.messages) {
@@ -1373,15 +1382,21 @@ function exportMarkdown(tab) {
     const who = m.role === "user" ? you : ai;
     const ts = m.timestamp ? ` · ${exportTimeStr(m.timestamp)}` : "";
     lines.push(`### ${who}${ts}`, "");
-    if (m.content) lines.push(m.content);
+    const body = m.role === "assistant" ? visibleText(m.content) : m.content;   // sticky tags out
+    if (body) lines.push(body);
     const imgs = exportImages(m);
     if (imgs.length) lines.push(`${m.content ? "\n" : ""}_${t("msg_exportImageCount", { n: imgs.length })}_`);
     lines.push("");
   }
+  // The notes themselves: the bubbles only say what changed in them.
+  if (notes.length) {
+    lines.push("---", "", `## ${t("sticky_exportHeading")}`, "");
+    for (const n of notes) lines.push(`### ${n.title || t("sticky_untitled")} (v${n.rev})`, "", n.content || "", "");
+  }
   downloadBlob(`${tab.title || t("msg_defaultChatTitle")}.md`, lines.join("\n"), "text/markdown");
 }
 
-function exportPdf(tab) {
+function exportPdf(tab, notes = []) {
   const { you, ai } = exportNames();
   const win = window.open("", "_blank");
   if (!win) { alert("Popup blocked — allow popups to export PDF."); return; }
@@ -1389,7 +1404,7 @@ function exportPdf(tab) {
     const who = m.role === "user" ? you : ai;
     const ts = m.timestamp ? exportTimeStr(m.timestamp) : "";
     const body = m.role === "assistant"
-      ? `<div class="body">${markdownToHtml(m.content || "")}</div>`
+      ? `<div class="body">${markdownToHtml(visibleText(m.content || ""))}</div>`
       : `<div class="body plain">${escapeHtml(m.content || "")}</div>`;
     const imgs = exportImages(m).map((s) => `<img src="${s}" />`).join("");
     return `<div class="msg ${m.role}"><div class="who">${escapeHtml(who)}<span class="ts">${ts}</span></div>${body}${imgs ? `<div class="imgs">${imgs}</div>` : ""}</div>`;
@@ -1409,7 +1424,12 @@ function exportPdf(tab) {
     table{border-collapse:collapse}td,th{border:1px solid #ddd;padding:4px 8px}
     @media print{.msg{background:#fff !important;border:1px solid #eee}}`;
   const pdfTitle = escapeHtml(tab.title || t("msg_defaultChatTitle"));
-  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${pdfTitle}</title><style>${css}</style></head><body><h1>${pdfTitle}</h1><div class="meta">${exportTimeStr(Date.now())} · ${escapeHtml(you)} &amp; ${escapeHtml(ai)}</div>${rows}<script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>`);
+  // The sticky notes themselves (the bubbles only say what changed in them).
+  const notesHtml = notes.length
+    ? `<h2>${escapeHtml(t("sticky_exportHeading"))}</h2>` + notes.map((n) =>
+        `<div class="msg"><div class="who">${escapeHtml(n.title || t("sticky_untitled"))}<span class="ts">v${n.rev}</span></div><div class="body">${markdownToHtml(n.content || "")}</div></div>`).join("")
+    : "";
+  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${pdfTitle}</title><style>${css}</style></head><body><h1>${pdfTitle}</h1><div class="meta">${exportTimeStr(Date.now())} · ${escapeHtml(you)} &amp; ${escapeHtml(ai)}</div>${rows}${notesHtml}<script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>`);
   win.document.close();
 }
 
@@ -1426,10 +1446,10 @@ function exportPdf(tab) {
     if (!fmt) return;
     exportMenu.hidden = true;
     const tab = getActiveTab();
-    materializeTab(tab).then((full) => {
-      if (fmt === "md") exportMarkdown(full);
-      else if (fmt === "pdf") exportPdf(full);
-      else if (fmt === "json") exportJson(full);
+    Promise.all([materializeTab(tab), fmt === "json" ? [] : stickyNotesForExport(tab).catch(() => [])]).then(([full, notes]) => {
+      if (fmt === "md") exportMarkdown(full, notes);
+      else if (fmt === "pdf") exportPdf(full, notes);
+      else if (fmt === "json") return exportJson(full);
     });
   });
   document.addEventListener("click", (e) => {
@@ -1525,6 +1545,15 @@ document.querySelector("#importChat").addEventListener("change", async (event) =
       const resolved = resolveImportedPersonality(data.personality);
       const tab = createTab(data.title || t("msg_importedChatTitle"), messages, resolved.personality);
       if (resolved.persona != null) tab.persona = resolved.persona;
+      // Sticky notes: recreate them here (the same note already here is reused; a copy
+      // that diverged gets a new id), then point the tab and the receipts at them.
+      if (Array.isArray(data.stickyIds) && data.stickyIds.length) {
+        const map = Array.isArray(data.stickies) ? await importStickies(data.stickies) : new Map();
+        const to = (id) => map.get(id) || id;
+        tab.stickyIds = data.stickyIds.map(to);
+        if (Array.isArray(data.stickyMuted) && data.stickyMuted.length) tab.stickyMuted = data.stickyMuted.map(to);
+        for (const m of messages) for (const op of m.stickyOps || []) if (op.id) op.id = to(op.id);
+      }
       state.tabs.unshift(tab);
     } catch (e) {
       const msgEl = document.createElement("div");

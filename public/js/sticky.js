@@ -11,7 +11,7 @@ import { getPrompt } from './i18n.js';
 import { saveTabs } from './settings.js';
 import {
   parseStickyText, opsOf, outsideText, parseEdits, applyEditGroup, isPlaceholderBody,
-  compactForStorage, streamDisplay, claimsChange, diffStats, hasStickyTags,
+  compactForStorage, streamDisplay, claimsChange, diffStats, hasStickyTags, lineDiff, estimateTokens,
 } from './sticky-protocol.js';
 
 // id -> { id, title, rev, content, aiWritable, deleted, updatedAt, lastActor, lastModel, revs }
@@ -30,6 +30,11 @@ export const tabStickyIds = (tab) => (Array.isArray(tab?.stickyIds) ? tab.sticky
 const tabOf = (tabOrId) => (typeof tabOrId === "string" ? state.tabs.find((t) => t.id === tabOrId) : tabOrId) || null;
 // The attached notes that exist and are not deleted, in chip order.
 export const liveStickies = (tab) => tabStickyIds(tab).map((id) => cache.get(id)).filter((n) => n && !n.missing && !n.deleted);
+// Notes attached "for me only" — shown in the dock, never sent to the model.
+export const tabMuted = (tab) => (Array.isArray(tab?.stickyMuted) ? tab.stickyMuted : []);
+export const isStickyMuted = (tab, id) => tabMuted(tab).includes(id);
+// What the model is actually given: live and not muted.
+export const sentStickies = (tab) => liveStickies(tab).filter((n) => !isStickyMuted(tab, n.id));
 
 async function api(method, url, body) {
   const res = await fetch(url, {
@@ -69,8 +74,20 @@ export async function refreshTabStickies(tabOrId) {
   const ids = tabStickyIds(tab);
   if (!ids.length) return;
   await chain;
-  try { await fetchStickies(ids); } catch (e) { console.warn("[sticky] refresh failed:", e); }
+  try {
+    await fetchStickies(ids);
+    // A note changed since the model last saw it: fetch the text it saw, so the turn
+    // can show the model what changed (stickyContextBlock is synchronous).
+    const seen = tab?.stickySeenByModel || {};
+    await Promise.all(sentStickies(tab).filter((n) => Number.isInteger(seen[n.id]) && seen[n.id] < n.rev && seen[n.id] > 0)
+      .map(async (n) => {
+        const key = `${n.id}@${seen[n.id]}`;
+        if (!revText.has(key)) { const r = await stickyRev(n.id, seen[n.id]); if (r) revText.set(key, r.content || ""); }
+      }));
+  } catch (e) { console.warn("[sticky] refresh failed:", e); }
 }
+// "<id>@<rev>" → that revision's text (revisions never change, so this never goes stale).
+const revText = new Map();
 
 export async function fetchSticky(id) {
   const r = await api("GET", `/api/stickies/${id}`);
@@ -123,8 +140,11 @@ export async function stickyRev(id, n) {
   const r = await api("GET", `/api/stickies/${id}/rev/${n}`);
   return r.ok ? r.data.rev : null;
 }
-export async function listStickies(q = "") {
-  const r = await api("GET", `/api/stickies${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+export async function listStickies(q = "", { deleted = false } = {}) {
+  const qs = new URLSearchParams();
+  if (q) qs.set("q", q);
+  if (deleted) qs.set("deleted", "1");
+  const r = await api("GET", `/api/stickies${qs.toString() ? `?${qs}` : ""}`);
   return r.ok ? r.data.notes || [] : [];
 }
 
@@ -144,8 +164,18 @@ export function detachSticky(tab, id) {
   tab.stickyIds = tabStickyIds(tab).filter((x) => x !== id);
   if (tab.stickyOpen === id) tab.stickyOpen = tab.stickyIds[0] || null;
   if (!tab.stickyIds.length) delete tab.stickyIds;
+  if (isStickyMuted(tab, id)) setStickyMuted(tab, id, false, { quiet: true });
   saveTabs();
   emit(id);
+}
+
+export function setStickyMuted(tab, id, muted, { quiet = false } = {}) {
+  if (!tab || !id) return;
+  const rest = tabMuted(tab).filter((x) => x !== id);
+  tab.stickyMuted = muted ? [...rest, id] : rest;
+  if (!tab.stickyMuted.length) delete tab.stickyMuted;
+  saveTabs();
+  if (!quiet) emit(id);
 }
 
 // Tabs (open in this page) that have a note attached.
@@ -156,7 +186,7 @@ export const tabsUsing = (id) => state.tabs.filter((t) => tabStickyIds(t).includ
 // The rules ride in the system prompt, and only while the tab has notes attached: the
 // system prompt then stays byte-identical turn after turn.
 export function stickySystemRules(tab) {
-  return liveStickies(tab).length ? `\n\n${getPrompt("stickyRules")}` : "";
+  return sentStickies(tab).length ? `\n\n${getPrompt("stickyRules")}` : "";
 }
 
 const attr = (s) => String(s ?? "").replace(/["\r\n]+/g, " ").trim();
@@ -165,18 +195,50 @@ const attr = (s) => String(s ?? "").replace(/["\r\n]+/g, " ").trim();
 // a note that changes there would invalidate the whole prefix cache every turn).
 // `failures` = what went wrong with the previous reply's tags, so the model can redo it.
 export function stickyContextBlock(tab, failures = []) {
-  const notes = liveStickies(tab);
+  const notes = sentStickies(tab);
+  if (tab) { tab.ctxStickyCount = notes.length; tab.ctxStickyTokens = 0; }
   if (!notes.length) return "";
+  const seen = tab?.stickySeenByModel || {};
   const body = notes.map((n) =>
-    `<sticky-note id="${n.id}" title="${attr(n.title)}" rev="${n.rev}" ai="${n.aiWritable === false ? "readonly" : "writable"}">\n${n.content || ""}\n</sticky-note>`).join("\n");
+    `<sticky-note id="${n.id}" title="${attr(n.title)}" rev="${n.rev}" ai="${n.aiWritable === false ? "readonly" : "writable"}">\n${n.content || ""}\n</sticky-note>${changedNote(n, seen[n.id])}`).join("\n");
   const fail = failures.map((f) => getPrompt("stickyFailNote", attr(f.title || cache.get(f.id)?.title || f.id || ""), getPrompt(`stickyFail_${f.error || f.status}`))).join("\n");
-  return `${getPrompt("stickyHeader")}\n${body}\n${getPrompt("stickyFooter")}${fail ? `\n${fail}` : ""}`;
+  const block = `${getPrompt("stickyHeader")}\n${body}\n${getPrompt("stickyFooter")}${fail ? `\n${fail}` : ""}`;
+  if (tab) tab.ctxStickyTokens = estimateTokens(block) + estimateTokens(getPrompt("stickyRules"));
+  return block;
+}
+
+// A note changed outside the model's own replies (the user typed, undid, restored, or
+// another chat edited it) since the model last saw it: say so, with the changed lines,
+// so the next edit builds on those changes instead of quietly undoing them.
+const CHANGE_LINES = 40;
+function changedNote(n, seenRev) {
+  if (!Number.isInteger(seenRev) || seenRev >= n.rev) return "";
+  const old = revText.get(`${n.id}@${seenRev}`);
+  let diff = "";
+  if (old !== undefined) {
+    const lines = lineDiff(old, n.content || "").filter((d) => d.t !== " ").map((d) => `${d.t} ${d.line}`);
+    diff = lines.slice(0, CHANGE_LINES).join("\n") + (lines.length > CHANGE_LINES ? `\n${getPrompt("stickyChangedMore", lines.length - CHANGE_LINES)}` : "");
+  }
+  return `\n${getPrompt("stickyChangedNote", attr(n.title || n.id), seenRev, n.rev, diff)}`;
+}
+
+// After a reply: the revisions the model has now seen — what it was shown, plus what
+// it wrote itself. A later change past these is "changed outside your replies".
+function noteSeenByModel(tab, seen, results) {
+  if (!tab) return;
+  const out = { ...(tab.stickySeenByModel || {}) };
+  for (const [id, rev] of Object.entries(seen || {})) out[id] = rev;
+  for (const r of results || []) if (r?.id && Number.isInteger(r.toRev) && (r.status === "applied" || r.status === "unchanged")) out[r.id] = r.toRev;
+  // Forget notes no longer attached.
+  const ids = new Set(tabStickyIds(tab));
+  for (const id of Object.keys(out)) if (!ids.has(id)) delete out[id];
+  tab.stickySeenByModel = out;
 }
 
 // The revisions the model is about to see — a rewrite is checked against these.
 export function stickySeen(tab) {
   const out = {};
-  for (const n of liveStickies(tab)) out[n.id] = n.rev;
+  for (const n of sentStickies(tab)) out[n.id] = n.rev;
   return out;
 }
 
@@ -222,7 +284,8 @@ export async function applyStickyReply(tabOrId, raw, ctx = {}) {
   const segs = parseStickyText(text);
   const ops = opsOf(segs);
   if (!ops.length) {
-    const claim = !!tab && liveStickies(tab).length > 0 && claimsChange(outsideText(segs));
+    if (!ctx.aborted) noteSeenByModel(tab, ctx.seen, []);
+    const claim = !!tab && sentStickies(tab).length > 0 && claimsChange(outsideText(segs));
     return { content: text, stickyOps: null, stickyClaim: claim };
   }
   const summary = outsideText(segs).replace(/\s+/g, " ").slice(0, 80);
@@ -230,7 +293,8 @@ export async function applyStickyReply(tabOrId, raw, ctx = {}) {
   // Stop writes nothing at all (the user called it off). A reply that was merely cut
   // short (length / timeout) still applies the tags it CLOSED; an unclosed one never.
   const halt = ctx.aborted ? "aborted" : "";
-  const allowed = new Set(tabStickyIds(tab));
+  // Only the notes the model was shown can be edited (a muted one was never in its view).
+  const allowed = new Set(sentStickies(tab).map((n) => n.id));
   const results = new Array(ops.length).fill(null);
 
   const willTouch = halt ? [] : [...new Set(ops.map((o) => o.attrs.id).filter((id) => id && allowed.has(id)))];
@@ -308,6 +372,8 @@ export async function applyStickyReply(tabOrId, raw, ctx = {}) {
     }
   });
 
+  noteSeenByModel(tab, ctx.seen, results);
+
   // Stored form: tags kept (that is what keeps the model using them), bodies of
   // rewrites/new notes elided — their text is in the ledger.
   const content = compactForStorage(segs, (k) => {
@@ -330,6 +396,10 @@ export async function revertStickyOps(msg, tabId) {
       if (o.op === "new") continue;   // a note the reply created stays (it may be attached elsewhere by now)
       const r = await api("POST", `/api/stickies/${o.id}/restore`, { rev: o.fromRev, actor: "revert", baseRev: o.toRev, tabId: tabId || "" });
       if (r.ok || r.status === 409) remember(r.data.note);
+      // The reply that made this change is being replaced: the revert is not news to
+      // the model (it will see the restored text as current).
+      const tab = tabOf(tabId);
+      if (r.ok && tab?.stickySeenByModel) tab.stickySeenByModel[o.id] = r.data.note.rev;
     }
   });
 }
@@ -351,5 +421,65 @@ export async function acceptStickyProposal(op, tabId, model) {
   if (w.conflict) return w;
   Object.assign(op, { status: "applied", fromRev: n.rev, toRev: w.note.rev, ...diffStats(before, op.proposal || "") });
   delete op.proposal;
+  // It is the model's own text now in place — not a change it needs telling about.
+  const tab = tabOf(tabId);
+  if (tab?.stickySeenByModel) tab.stickySeenByModel[op.id] = w.note.rev;
   return w;
+}
+
+// ── Other windows ───────────────────────────────────────────────────────────────
+
+// Server-sent change events (server/stickies.js): another browser window or the iPad
+// wrote a note → refetch it if this page has it. Our own writes arrive too and are
+// skipped (the cache already holds that revision).
+let events = null;
+export function connectStickyEvents() {
+  if (events || typeof EventSource === "undefined") return;
+  let opened = false;
+  events = new EventSource("/api/stickies/events");
+  events.onmessage = (e) => {
+    let ev;
+    try { ev = JSON.parse(e.data); } catch { return; }
+    const have = cache.get(ev.id);
+    if (!have) return;
+    if (ev.kind === "meta" || have.missing || have.rev !== ev.rev) fetchStickies([ev.id]).catch(() => {});
+  };
+  // After a reconnect (server restart, laptop sleep) changes may have been missed.
+  events.onopen = () => {
+    if (opened) fetchStickies([...cache.keys()]).catch(() => {});
+    opened = true;
+  };
+}
+
+// ── Export / import with a conversation ─────────────────────────────────────────
+
+// The attached notes with their whole ledgers, for a self-contained JSON export.
+export async function exportStickies(ids) {
+  const out = [];
+  for (const id of ids || []) {
+    const r = await api("GET", `/api/stickies/${id}/export`);
+    if (r.ok) out.push({ id, title: r.data.note.title, aiWritable: r.data.note.aiWritable, revs: r.data.revs });
+  }
+  return out;
+}
+
+// The current text of each note, for Markdown/PDF exports (a reader needs the notes —
+// the bubbles only say what changed).
+export async function stickyNotesForExport(tab) {
+  const ids = tabStickyIds(tab);
+  if (!ids.length) return [];
+  await fetchStickies(ids);
+  return ids.map((id) => cache.get(id)).filter((n) => n && !n.missing);
+}
+
+// Recreate an exported conversation's notes here. Returns Map(oldId → id here):
+// the same note already here is reused; a diverged copy gets a new id.
+export async function importStickies(list) {
+  const map = new Map();
+  for (const n of list || []) {
+    if (!n?.id || !Array.isArray(n.revs)) continue;
+    const r = await api("POST", "/api/stickies/import", { id: n.id, title: n.title, aiWritable: n.aiWritable, revs: n.revs });
+    if (r.ok) { remember(r.data.note); map.set(n.id, r.data.note.id); }
+  }
+  return map;
 }
