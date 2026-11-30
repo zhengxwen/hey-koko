@@ -162,6 +162,9 @@
     "ids": [
       "minimax-h3-t2v",
       "minimax-h3-r2v",
+      "minimax-h3-sulphur3-t2v",
+      "minimax-h3-sulphur3-r2v",
+      "minimax-h3-sulphur3-raw",
       "10eros-max-h3-t2v",
       "10eros-max-h3-r2v",
       "10eros-max-h3-t2v:turbo",

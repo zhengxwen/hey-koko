@@ -1073,9 +1073,12 @@ export function resolveModelToken(token) {
 // "minimax" here does not misroute anything — it silently DROPS the model out of every
 // H3-gated branch, so the ⚙ panel loses its H3 knobs and the hint falls through to the
 // generic Stable-Diffusion line. The trailing "h3" requirement keeps TenStrip's separate
-// LTX-2.3 10Eros line (no "h3" in its filenames) out of this test. The "(?!.?image)"
+// LTX-2.3 10Eros line out of this test — by the brand word, because 10Eros's H3 line
+// stopped saying "h3" at v1.0 ("10Eros_Max_8stepTurbo_v1.0_hybrid"): with the old
+// "10eros.*h3" this file lost every ⚙ H3 control. Sulphur 3 is in here too — it is an
+// H3 finetune whose name says "sulphur", the LTX family word. The "(?!.?image)"
 // keeps MiniMax-H3-Image (a separate image model) out, same as the server.
-const H3_RE = /minimax.?h3(?!.?image)|10eros.*h3/i;
+const H3_RE = /minimax.?h3(?!.?image)|10eros(?:.*h3|.?max)|sulphur[-_. ]?3|(?:^|[_-])s3(?=[_.-]|$)/i;
 // MiniMax-H3-Image — mirrors H3IMG_RE in server/comfy.js. Display-side only.
 const H3IMG_RE = /minimax.?h3.?image/i;
 // SenseNova U1.6 — mirrors SENSENOVA_RE in server/comfy.js. Display-side only.
@@ -1094,14 +1097,16 @@ const H3_REF_RE = /ref2va|hybrid|ref[-_]?delta/i;
 const h3RefDeltaTurbo = (n) => /ref[-_]?delta/i.test(n || "") && H3_RE.test(n || "") && /turbo/i.test(n || "");
 
 // Mirrors LTX_MODEL_RE in server/comfy.js — "sulphur" is an LTX-family checkpoint whose
-// filename says nothing about LTX. Display-side only (auto-defaults / hint / component
-// summary), so a drift here costs a wrong hint, never a wrong workflow.
-const LTX_RE = /ltx|sulphur/;
+// filename says nothing about LTX, and Sulphur 3 is the reverse: an H3 finetune whose
+// name says sulphur, so it is excluded here exactly as on the server. Display-side only
+// (auto-defaults / hint / component summary), so a drift here costs a wrong hint, never
+// a wrong workflow.
+const LTX_RE = /ltx|sulphur(?![-_. ]?3)/;
 
 // Mirrors LORA_BAKED_IN in server/comfy.js: finetunes shipped BOTH as a checkpoint
 // and as a LoRA of the same training, which must not be stacked on their own base.
 // The server enforces this regardless; here it only greys the option and says why.
-const LORA_BAKED_IN_RE = [/sulphur/i];
+const LORA_BAKED_IN_RE = [/sulphur(?![-_. ]?3)/i];
 
 // Short "what is this and what strength" hint appended to each LoRA option. It goes
 // in the VISIBLE label rather than an <option title> because option tooltips are
@@ -1131,7 +1136,7 @@ function krea2LoraTrigger(name) {
 }
 
 function ltxLoraHint(name) {
-  if (/sulphur/i.test(name)) return t("comfy_ltxLora_hint_sulphur");
+  if (/sulphur(?![-_. ]?3)/i.test(name)) return t("comfy_ltxLora_hint_sulphur");
   if (/distill/i.test(name)) return t("comfy_ltxLora_hint_distill");
   return "";
 }
@@ -1249,7 +1254,7 @@ function videoAutoDefaults(modelName) {
   // frames, always cfg 1 (distilled transformer). Steps still flip with the unseen
   // two-stage-vs-single-stage choice, so they stay a bare "Auto" like the 2.3 cascade.
   if (/ltx.?2[._]5/.test(m)) return { fps: 24, length: 121, cfg: 1 };
-  if (LTX_RE.test(m)) return { fps: /sulphur/.test(m) ? 24 : 25, length: 97 };
+  if (LTX_RE.test(m)) return { fps: /sulphur(?![-_. ]?3)/.test(m) ? 24 : 25, length: 97 };
   if (/hunyuan/.test(m)) return { fps: 24, length: 49, steps: 20, cfg: 6 };
   // Phantom: fixed 50-step / cfg 7.5 (uni_pc) — no distill LoRA, so it never varies.
   if (/phantom/.test(m)) return { fps: 24, length: 81, steps: 50, cfg: 7.5 };
@@ -1382,7 +1387,7 @@ function videoFamilyOf(name) {
   if (/union/.test(n)) return "ltxunion";            // before the generic /ltx/
   if (/msr/.test(n)) return "ltxmsr";                // before the generic /ltx/
   if (/ia2v/.test(n)) return "ltxia2v";              // before the generic /ltx/
-  if (/ltx|sulphur/.test(n)) return "ltx";
+  if (/ltx|sulphur(?![-_. ]?3)/.test(n)) return "ltx";   // Sulphur 3 is H3, not LTX
   if (/hunyuan/.test(n)) return "hunyuan";
   if (/fun.?vace/.test(n)) return "funvace";
   if (/14b/.test(n) || n === "wan2.2_14b") return "wan14b";

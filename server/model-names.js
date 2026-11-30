@@ -4,6 +4,23 @@
 // One family owns its own naming rule — see the header of server/eros-h3.js for why.
 const { EROS_H3_RE, erosH3, erosH3FromId, erosH3Label } = require("./eros-h3");
 
+// SulphurAI numbers its uncensored finetunes by its OWN generation, not by the base
+// model's: Sulphur 2 is an LTX-2.3 finetune, Sulphur 3 is a MiniMax H3 one. So the family
+// word says nothing about the architecture, and the LTX rules' bare /sulphur/ claims a
+// Sulphur-3 checkpoint — giving it the "ltx2-sulphur" id, the "LTX-2 Sulphur" label,
+// LTX's 1920x1088 envelope and, in comfy.js, the LTX AV builder. All of it silently: an
+// LTX graph validates with any checkpoint in the folder, because the enum check only asks
+// whether the filename is in that directory, not what architecture it holds (the same way
+// Sulphur 2 itself was first mis-detected). So this rule runs BEFORE every LTX rule, and
+// LTX_MODEL_RE excludes it explicitly rather than relying on rule order alone.
+//
+// Both spellings the line is published under:
+//   s3 / s3_raw / s3_ref2va / s3_raw_int8 / s3_w4a8        SulphurAI/Sulphur-3 itself
+//   sulphur3-int8-convrot / Sulphur-3_Ref2VA-…             third-party quantisations
+// The bare "s3" branch needs a separator or the end after it — that is what keeps it from
+// firing inside an unrelated word, and it matched 0 of the 121 model files on the live box.
+const SULPHUR3_RE = /sulphur[-_. ]?3|(?:^|[_-])s3(?=[_.-]|$)/i;
+
 // MODEL IDENTITY. One canonical, stable, lowercase id per model — the key the gallery
 // records, the `-m/--model` flag accepts, and the picker labels itself from.
 //
@@ -92,11 +109,15 @@ const PRECISION_RE = new RegExp(`(?:^|[_-])(?:pruned_)?(${PRECISION_TOKENS})(?=[
 // The set is TenStrip's 10Eros H3 line and only it, which is not a question this module
 // answers any more: that family renames itself often enough to have its own rule, in
 // server/eros-h3.js, and EROS_H3_RE is the sentinel it publishes.
+// Sulphur 3 is the second such line, for the same reason and with the same sizes: its
+// tier-less files (s3, s3_raw, s3_ref2va) are 37.46 GiB each — byte-for-byte the pruned
+// bf16 build — while every quantisation says so in the name (s3_raw_int8, s3_w4a8,
+// sulphur3-int8-convrot).
 const PRECISION_RE_G = new RegExp(`(?:^|[_-])(?:pruned_)?(?:${PRECISION_TOKENS})(?=[_.-]|$)`, "ig");
 
 function precisionOf(name) {
   const m = PRECISION_RE.exec(name || "");
-  if (!m) return EROS_H3_RE.test(name || "") ? "bf16" : null;
+  if (!m) return EROS_H3_RE.test(name || "") || SULPHUR3_RE.test(name || "") ? "bf16" : null;
   const tok = m[1].toLowerCase();
   if (tok.startsWith("nvfp4")) return "nvfp4";
   if (tok === "mxfp8") return "mxfp8";
@@ -261,6 +282,18 @@ const FILE_ID_RULES = [
   [/qwen.?image/, "qwen-image"],
   [/omnigen/, "omnigen2"],
   [/pix2pix|instruct.?pix/, "instruct-pix2pix"],
+  // Sulphur 3 BEFORE the Sulphur rule below, which matches its filenames too — see
+  // SULPHUR3_RE for why one family word covers two architectures. One rule, three ids,
+  // because these are three different weight FILES rather than three quantisations of
+  // one: `s3_raw` is the same merge WITHOUT the RL LoRA and is the only variant with an
+  // official int8, so folding it into `s3`'s id would make the ⚙ precision menu offer
+  // "int8" on the recommended weight and silently load the other one — the mistake
+  // krea2-raw/krea2-turbo and boogu-base/boogu-turbo have their own ids to avoid. The
+  // task segment follows the stock H3 ids; ref2va wins over "raw" because the task is
+  // what decides the builder's inputs. Named "minimax-h3-…" so the H3 prefix rules
+  // (1376x768 in MAX_SIZE, the h3-prompt-writing skill) pick it up without an edit:
+  // the finetune changes no tensor shape, so H3's envelope is its envelope.
+  [SULPHUR3_RE, (b) => `minimax-h3-sulphur3${/ref2va/.test(b) ? "-r2v" : /(?:^|[_-])raw/.test(b) ? "-raw" : "-t2v"}`],
   [/sulphur/, "ltx2-sulphur"],
   [/ltx.?2[._]?5/, "ltx2.5-22b"],
   [/ltx/, "ltx2.3-22b"],
@@ -372,6 +405,10 @@ const ID_LABELS = {
   "minimax-h3-r2v": "MiniMax H3 (r2v)",
   "minimax-h3:refdelta": "MiniMax H3 Ref-Delta Fused (all modes)",
   "minimax-h3:fused-turbo": "MiniMax H3 Fused Turbo (all modes)",
+  // Spelled "Sulphur 3", never bare "Sulphur": the LTX-2 label below is the other one.
+  "minimax-h3-sulphur3-t2v": "MiniMax H3 Sulphur 3 (t2v / i2v)",
+  "minimax-h3-sulphur3-r2v": "MiniMax H3 Sulphur 3 (r2v)",
+  "minimax-h3-sulphur3-raw": "MiniMax H3 Sulphur 3 raw (t2v / i2v)",
   "10eros-max-h3-t2v": "10Eros-Max H3 (t2v / i2v)",
   "10eros-max-h3-r2v": "10Eros-Max H3 (r2v)",
   "10eros-max-h3-t2v:turbo": "10Eros-Max H3 TURBO (t2v / i2v)",
@@ -388,7 +425,9 @@ const ID_LABELS = {
   "ltx2.5-22b:track": "LTX-2.5 22B Motion Track",
   "ltx2.3-22b:msr": "LTX-2.3 22B MSR",
   "ltx2.3-22b:union": "LTX-2.3 22B Union",
-  "ltx2-sulphur": "LTX-2 Sulphur",
+  // Architecture first, then the finetune's own generation — the shape "MiniMax H3
+  // Sulphur 3" uses, so the picker cannot read as one model with a version suffix.
+  "ltx2-sulphur": "LTX-2.3 Sulphur 2",
   hunyuanvideo: "HunyuanVideo",
   "hunyuan3d-2.1": "Hunyuan3D 2.1",
   pixal3d: "Pixal3D",
@@ -534,6 +573,7 @@ function labelForId(id) {
 
 module.exports = {
   maxSizeForId,
+  SULPHUR3_RE,
   PRECISION_RE_G, PREC_AUTO_ORDER,
   precisionOf, precisionBase, pickPrecision, bestTier,
   canonicalModelId, galleryModelId, labelForId,

@@ -16,6 +16,7 @@ const {
   PRECISION_RE_G, PREC_AUTO_ORDER,
   precisionOf, precisionBase, pickPrecision, bestTier,
   canonicalModelId, galleryModelId, labelForId, maxSizeForId,
+  SULPHUR3_RE,
 } = require("./model-names");
 // 10Eros-Max H3 has its own naming rule: its filenames are rewritten faster than its
 // weights change, and four sentinels in THIS file were broken by that. Everything this
@@ -830,7 +831,11 @@ function editIsCheckpoint(editType) {
 // generated audio, same as ltx-2.3-22b). Without it the file falls through to
 // plainCkpts and is offered as a txt2img checkpoint, which would run the generic SD
 // path. One constant because the family is matched by NAME in four separate places.
-const LTX_MODEL_RE = /ltx|sulphur/i;
+// Sulphur 3 is EXCLUDED: same vendor, same family word, but it is a MiniMax H3 finetune,
+// not an LTX one (see SULPHUR3_RE in model-names.js). videoTypeOf happens to test H3
+// first, so the dispatch would be right by accident — but this constant is also what the
+// label, the READY list and the LTX LoRA slot read, and those have no such ordering.
+const LTX_MODEL_RE = /ltx|sulphur(?![-_. ]?3)/i;
 
 // LTX files that are COMPONENTS of a graph, not selectable models. The distilled
 // "transformer only" release carries no VAE or text encoder, so every builder here —
@@ -915,7 +920,9 @@ const LTX25_TRACK_MAX = 16;
 // unmerged route to the same finetune (its metadata — dim/alpha 768/768, module
 // networks.lora_ltx2 — marks it as a style/content layer, NOT a step-distiller;
 // don't set it to a distiller's 0.4–0.7).
-const LORA_BAKED_IN = [/sulphur/i];
+// Sulphur 2 only: Sulphur 3 publishes a checkpoint and a LoRA of the same training too,
+// but it is an H3 finetune and H3's LoRA slot is a different list (H3_LORA_RE).
+const LORA_BAKED_IN = [/sulphur(?![-_. ]?3)/i];
 function loraBakedIn(model, lora) {
   return LORA_BAKED_IN.some((re) => re.test(model || "") && re.test(lora || ""));
 }
@@ -1018,7 +1025,8 @@ async function music3Companions() {
 // Qwen3-VL-32B text encoder with the video model, but nothing else — matched here it
 // would take the video id, fold into the stock fl2va row as an "int8 variant", and the
 // precision menu could load an image DiT into the video graph.
-const H3_MODEL_RE = new RegExp(`minimax.?h3(?!.?image)|${EROS_H3_RE.source}`, "i");
+// Sulphur 3 belongs here, not in the LTX family its name suggests — SULPHUR3_RE.
+const H3_MODEL_RE = new RegExp(`minimax.?h3(?!.?image)|${EROS_H3_RE.source}|${SULPHUR3_RE.source}`, "i");
 // The TURBO builds are step-distilled into the WEIGHTS — no LoRA involved. That makes
 // them a different sampling recipe (6 steps, not 20), and it makes stacking a turbo
 // LoRA on top a double distillation.
@@ -2172,7 +2180,10 @@ function isModelReady(name, group, type) {
     /omnigen/, /pix2pix|instruct.?pix/,              // instruction edit
     /animate/,                                        // animate MOVE (base unet)
     /scail/,                                          // scail replace (base unet)
-    /ti2v.*5b/, /hunyuan/, /ltx/, /sulphur/, /phantom/, // video generators (sulphur = LTX family, verified)
+    // LTX_MODEL_RE rather than /ltx/ + /sulphur/: Sulphur 2 is LTX family and verified,
+    // while Sulphur 3 is an H3 finetune nobody here has run yet — it must not inherit
+    // the LTX entry's verification. It shows as ⚠️ not-ready until a real run says so.
+    /ti2v.*5b/, /hunyuan/, LTX_MODEL_RE, /phantom/,   // video generators
     // MiniMax H3 — BOTH weight files verified end-to-end through buildMiniMaxH3 (Aug 2026):
     // fl2va (t2v / i2v / first-last-frame) and ref2va (reference-driven). The ref2va pass
     // also settles the autogrow question: a wrong slot key reaches execute() as a stray
@@ -2276,7 +2287,11 @@ async function proxyComfyModels(req, res) {
     // were trained on Krea-2's own 12B DiT and match almost no keys on the Flux checkpoint
     // the panorama recipe generates with. They'd be ten entries that quietly do nothing.
     // SenseNova's step-distill LoRA is SenseNova's own: on Flux it would match nothing.
-    const panoLoras = allLoras.filter((n) => !VIDEO_LORA_RE.test(n) && !KREA2_RE.test(n) && !SENSENOVA_LORA_RE.test(n));
+    // Sulphur 3's LoRAs (s3_raw_lora, sulphur3_lora_r256) are H3 video LoRAs, but the
+    // exclusion above only knows the "sulphur" spelling — "s3_raw_lora" carries neither
+    // that nor any other video word, so it would reach the Flux slot and quietly match
+    // nothing. Reuses the one sentinel instead of a second spelling in VIDEO_LORA_RE.
+    const panoLoras = allLoras.filter((n) => !VIDEO_LORA_RE.test(n) && !SULPHUR3_RE.test(n) && !KREA2_RE.test(n) && !SENSENOVA_LORA_RE.test(n));
     // Krea-2's own style LoRA slot: the nine official style LoRAs. The style-REFERENCE
     // LoRA is excluded — it is mounted by the style-reference graph, which also wires the
     // reference images it exists to read; offered here it would load without them.
@@ -5213,7 +5228,10 @@ async function videoCompanions(videoType, model, opts = {}) {
     // arrives baked into the checkpoint (sulphur_dev_*) or stacked as a LoRA over a
     // plain ltx-2.3 base. Its own distilled workflow computes the base schedule with
     // LTXVScheduler at a much larger shift instead; LTX_RECIPES.sulphur carries that.
-    const sulphurSelected = /sulphur/i.test(model || "") || /sulphur/i.test(lora || "");
+    // Reachable only for videoType "ltx", which Sulphur 3 is not — but spelled with the
+    // guard anyway, so that no executable /sulphur/ in the tree is ambiguous about which
+    // generation (and so a future caller cannot reach it with an H3 weight).
+    const sulphurSelected = /sulphur(?![-_. ]?3)/i.test(model || "") || /sulphur(?![-_. ]?3)/i.test(lora || "");
     const recipe = sulphurSelected ? "sulphur" : "base";
     // Sulphur's workflow pins the "condsafe" re-ranked distiller specifically; the
     // ltx-2.3 templates use the 1.1 distilled LoRA. Fall back to any LTX distiller.
@@ -5392,7 +5410,7 @@ function videoPreset(videoType, model, turbo) {
       // fps follows each finetune's own workflow: ltx-2.3's templates run 25, both
       // Sulphur workflows run 24. It reaches LTXVConditioning + the audio latent, so
       // it isn't only a mux setting — keep each family on the rate it was tuned at.
-      const fps = /sulphur/i.test(model || "") ? 24 : 25;
+      const fps = /sulphur(?![-_. ]?3)/i.test(model || "") ? 24 : 25;
       return { sampler: "euler", scheduler: "simple", cfg: 1, steps: 11, shift: 0, width: 1280, height: 704, length: 97, fps, dimMult: 64, lenMult: 8 };
     }
     // Fallback (no distilled LoRA / no upscaler): the older single-stage path with
