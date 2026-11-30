@@ -154,6 +154,12 @@ function renderChips(tab, ids) {
       chip.title = `${chip.title} — ${t("sticky_mutedChip")}`;
       chip.appendChild(el("span", "stickyMutedTag", "🙈"));
     }
+    // A chat's own note is the default and carries no mark; one saved to disk does.
+    if (!S.isLocalSticky(id)) {
+      chip.classList.add("isShared");
+      chip.title = `${chip.title} — ${t("sticky_sharedChip")}`;
+      chip.appendChild(el("span", "stickySharedTag", "💾"));
+    }
     chip.addEventListener("click", () => { tab.stickyOpen = id; saveTabs(); render(); });
     chip.addEventListener("dblclick", () => startRename(id, chip));
     box.appendChild(chip);
@@ -351,19 +357,32 @@ function popover(anchor, items) {
 function openMoreMenu(id, anchor) {
   const tab = getActiveTab();
   const n = S.getSticky(id);
+  const own = S.isLocalSticky(id);
   popover(anchor, [
     { label: t("sticky_rename"), run: () => { const chip = els.chips.querySelector(".stickyChip.isActive"); if (chip) startRename(id, chip); } },
-    { label: t("sticky_duplicate"), run: async () => {
+    // This chat's own note: a copy beside it. (A shared note's "own copy" is the
+    // conversion below, which keeps the history.)
+    own && { label: t("sticky_duplicate"), run: async () => {
       const cur = await S.fetchSticky(id);
       if (!cur) return;
       const copy = await S.createSticky({ title: `${titleOf(cur)} ${t("sticky_copySuffix")}`.trim(), content: cur.content || "", actor: "user", tabId: tab?.id || "" });
-      S.detachSticky(tab, id);
       S.attachSticky(tab, copy.id);
     } },
-    { label: t("sticky_detach"), run: () => S.detachSticky(tab, id) },
+    own && !n?.deleted && { label: t("sticky_share"), run: async () => {
+      try { await S.shareSticky(tab, id); } catch (e) { alert(t("sticky_convertFailed", { error: e.message })); }
+      render(true);
+    } },
+    !own && !n?.deleted && { label: t("sticky_privatize"), run: async () => {
+      const others = S.tabsUsing(id).filter((tb) => tb !== tab).length;
+      if (!confirm(others ? t("sticky_privatizeCopyConfirm", { title: titleOf(n), n: others }) : t("sticky_privatizeConfirm", { title: titleOf(n) }))) return;
+      try { await S.privatizeSticky(tab, id); } catch (e) { alert(t("sticky_convertFailed", { error: e.message })); }
+      render(true);
+    } },
+    // A chat's own note cannot be taken off its chat (no other chat could attach it).
+    !own && { label: t("sticky_detach"), run: () => S.detachSticky(tab, id) },
     { label: t("sticky_delete"), danger: true, run: async () => {
       const users = S.tabsUsing(id);
-      if (!confirm(t("sticky_deleteConfirm", { title: titleOf(n), n: users.length }))) return;
+      if (!confirm(own ? t("sticky_deleteOwnConfirm", { title: titleOf(n) }) : t("sticky_deleteConfirm", { title: titleOf(n), n: users.length }))) return;
       await S.patchSticky(id, { deleted: true }).catch(() => {});
       for (const tb of users) S.detachSticky(tb, id);
     } },
@@ -408,7 +427,7 @@ async function toggleAddMenu(force) {
   const fill = async () => {
     const tab = getActiveTab();
     const have = new Set(S.tabStickyIds(tab));
-    const all = (await S.listStickies(search.value.trim(), { deleted: showDeleted }))
+    const all = (await S.listStickies(search.value.trim(), { deleted: showDeleted, tabId: tab?.id || "" }))
       .filter((n) => !have.has(n.id) && (!showDeleted || n.deleted));
     list.innerHTML = "";
     if (!all.length) { list.appendChild(el("div", "stickyEmpty", t(showDeleted ? "sticky_noDeleted" : "sticky_noOthers"))); return; }
@@ -421,7 +440,7 @@ async function toggleAddMenu(force) {
         setOpen(true);
         render(true);
       });
-      row.appendChild(el("span", "stickyPickTitle", titleOf(n)));
+      row.appendChild(el("span", "stickyPickTitle", `${S.isLocalSticky(n.id) ? "" : "💾 "}${titleOf(n)}`));
       row.appendChild(el("span", "stickyPickMeta", `${n.deleted ? `${t("sticky_deletedTag")} · ` : ""}v${n.rev} · ${ago(n.updatedAt)}`));
       list.appendChild(row);
     }

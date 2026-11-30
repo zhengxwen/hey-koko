@@ -37,7 +37,7 @@ import { parseRemind, addReminder, describeReminder, markActivity } from './proa
 import { activeToolSchemas, executeTool, getToolLabel, searchEngineChoice, toolsActive, toolsSystemHint } from './tools.js';
 import { openInlineEditor } from './inline-editor.js';
 import { refreshTabStickies, stickySystemRules, stickyContextBlock, stickySeen, failedOps, applyStickyReply,
-         stickyStreamDisplay, stickyDisplayText, revertStickyOps, tabStickyIds, ensureSkillSticky, endStickyLive } from './sticky.js';
+         stickyStreamDisplay, stickyDisplayText, revertStickyOps, tabStickyIds, ensureSkillSticky, endStickyLive, forkTabStickies } from './sticky.js';
 import { renderStickyReceipts, openSaveToNoteMenu, handleStickyCommand, stickyStreamLabel, syncStickyDock, closeStickyDock, openStickyDock } from './sticky-dock.js';
 import { applyHighlights, captureAnchor, highlightsInSelection, registerHighlightHost, resolveHighlightHost } from './highlight.js';
 
@@ -849,7 +849,7 @@ function renderBgPlaceholder(message) {
   return el;
 }
 
-function forkConversation(index) {
+async function forkConversation(index) {
   const tab = getActiveTab();
   const forkedMessages = tab.messages.slice(0, index + 1).map((m) => ({ ...m }));
   const newTab = createTab(`${tab.title} ${t("msg_fork")}`, forkedMessages, tab.personality);
@@ -857,9 +857,16 @@ function forkConversation(index) {
   if (tab.tags && tab.tags.length > 0) {
     newTab.tags = tab.tags.map(t => ({ ...t }));
   }
-  // Sticky notes are SHARED by the fork, not copied (they live outside the chat); the
-  // dock's ⋯ → "Duplicate as an independent copy" splits one off when wanted.
-  if (tabStickyIds(tab).length) { newTab.stickyIds = [...tab.stickyIds]; newTab.stickyOpen = tab.stickyOpen || null; }
+  // Sticky notes: the chat's own notes are copied (with their history) for the fork, so
+  // each chat edits its own from here on; notes saved to disk stay shared by both.
+  // Copied before the fork appears, so nothing can be typed into the original's note.
+  if (tabStickyIds(tab).length) {
+    newTab.stickyIds = [...tab.stickyIds];
+    newTab.stickyOpen = tab.stickyOpen || null;
+    if (tab.stickyMuted?.length) newTab.stickyMuted = [...tab.stickyMuted];
+    if (tab.stickySkill) newTab.stickySkill = { ...tab.stickySkill };
+    await forkTabStickies(tab, newTab);
+  }
   const tabIndex = state.tabs.indexOf(tab);
   state.tabs.splice(tabIndex, 0, newTab);
   switchTab(newTab.id);

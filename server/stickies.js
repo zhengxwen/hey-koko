@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Xiuwen Zheng
 
-// Sticky notes: Markdown documents that live beside the conversation instead of inside
-// it. A chat tab only records which notes it has attached (tab.stickyIds); the notes
-// themselves are here, on disk, so several tabs can share one and every change is kept.
+// Sticky notes saved to disk: Markdown documents that live beside the conversation
+// instead of inside it. A chat tab only records which notes it has attached
+// (tab.stickyIds); these notes are here, on disk, so several tabs can share one and every
+// change is kept. (A chat's own notes — the default — never come here: they live in the
+// browser's IndexedDB, public/js/sticky-local.js, until the user saves one to disk.)
 //
 // Layout:
 //   stickies/<id>/meta.json       { id, title, createdAt, aiWritable, deleted }
@@ -340,6 +342,20 @@ function handle(req, res) {
       .catch((e) => fail(res, e));
     return true;
   };
+
+  // DELETE /api/stickies/:id → removed from disk for good (it became one chat's own note,
+  // kept in that browser). The soft delete (PATCH deleted) is what the dock's Delete does.
+  if (!sub && req.method === "DELETE") {
+    serial(id, () => {
+      const e = load(id);
+      if (!e) { sendJson(res, 404, { error: "not found" }); return; }
+      broadcast(e, "purge");
+      fs.rmSync(noteDir(id), { recursive: true, force: true });
+      cache.delete(id);
+      sendJson(res, 200, { ok: true });
+    }).catch((e) => fail(res, e));
+    return true;
+  }
 
   if (!sub && req.method === "PUT") return mutate(writeNote);
   if (!sub && req.method === "PATCH") return mutate((e, body) => { patchMeta(e, body); return { meta: true }; });

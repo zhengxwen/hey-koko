@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Xiuwen Zheng
 
-// Sticky notes — the data side: a cache of the notes on disk (server/stickies.js), which
-// tab has which attached, what the model is shown each turn, and what happens to a reply
-// that carries sticky tags. The dock UI lives in sticky-dock.js; the tag grammar in
+// Sticky notes — the data side: a cache of the notes, which tab has which attached, what
+// the model is shown each turn, and what happens to a reply that carries sticky tags.
+// Two kinds share one interface: a conversation's own notes (the default) live in this
+// browser's IndexedDB (sticky-local.js, ids "l…"); notes saved to disk (server/stickies.js,
+// ids "s…") can be attached to several chats. `api()` routes by id, so nothing above it
+// cares which kind a note is. The dock UI lives in sticky-dock.js; the tag grammar in
 // sticky-protocol.js. Plan: ~/.hey-koko/plans/sticky-notes.md.
 
 import { state } from './state.js';
 import { getPrompt } from './i18n.js';
 import { saveTabs } from './settings.js';
+import * as local from './sticky-local.js';
 import {
   parseStickyText, opsOf, outsideText, parseEdits, applyEditGroup, isPlaceholderBody,
   compactForStorage, streamDisplay, claimsChange, diffStats, hasStickyTags, lineDiff, estimateTokens,
@@ -36,7 +40,19 @@ export const isStickyMuted = (tab, id) => tabMuted(tab).includes(id);
 // What the model is actually given: live and not muted.
 export const sentStickies = (tab) => liveStickies(tab).filter((n) => !isStickyMuted(tab, n.id));
 
+export const isLocalSticky = local.isLocalStickyId;
+const LOCAL_URL_RE = /^\/api\/stickies\/l[0-9a-f]{8}(\/|\?|$)/;
+
+// One request. A conversation's own note (and creating/importing one: `local: true` in
+// the body) is answered from IndexedDB; everything else goes to the server.
 async function api(method, url, body) {
+  if (LOCAL_URL_RE.test(url) || (body?.local && (url === "/api/stickies" || url === "/api/stickies/import"))) {
+    const { local: _, ...rest } = body || {};
+    return local.handle(method, url, rest);
+  }
+  return serverApi(method, url, body);
+}
+async function serverApi(method, url, body) {
   const res = await fetch(url, {
     method, headers: { "Content-Type": "application/json" },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -58,13 +74,18 @@ function remember(note) {
 export async function fetchStickies(ids) {
   const want = [...new Set(ids.filter(Boolean))];
   if (!want.length) return [];
-  const r = await api("GET", `/api/stickies?ids=${encodeURIComponent(want.join(","))}`);
-  if (!r.ok) return [];
-  for (const n of r.data.notes || []) remember(n);
-  for (const id of r.data.missing || []) {
+  const mine = want.filter(isLocalSticky), shared = want.filter((id) => !isLocalSticky(id));
+  const got = { notes: [], missing: [] };
+  if (mine.length) { const r = await local.getMany(mine); got.notes.push(...r.notes); got.missing.push(...r.missing); }
+  if (shared.length) {
+    const r = await serverApi("GET", `/api/stickies?ids=${encodeURIComponent(shared.join(","))}`);
+    if (r.ok) { got.notes.push(...(r.data.notes || [])); got.missing.push(...(r.data.missing || [])); }
+  }
+  for (const n of got.notes) remember(n);
+  for (const id of got.missing) {
     if (!cache.get(id)?.missing) { cache.set(id, { id, missing: true }); emit(id); }
   }
-  return r.data.notes || [];
+  return got.notes;
 }
 
 // Bring the tab's attached notes up to date. Awaited right before a turn is built
@@ -95,9 +116,10 @@ export async function fetchSticky(id) {
   return r.ok ? remember(r.data.note) : cache.get(id) || null;
 }
 
-export function createSticky({ title = "", content = "", actor = "user", ...prov } = {}) {
+// A new note belongs to its conversation (IndexedDB) unless `shared` asks for one on disk.
+export function createSticky({ title = "", content = "", actor = "user", shared = false, ...prov } = {}) {
   return enqueue(async () => {
-    const r = await api("POST", "/api/stickies", { title, content, actor, ...prov });
+    const r = await api("POST", "/api/stickies", { title, content, actor, ...prov, ...(shared ? {} : { local: true }) });
     if (!r.ok) throw new Error(r.data.error || `HTTP ${r.status}`);
     return remember(r.data.note);
   });
@@ -140,12 +162,21 @@ export async function stickyRev(id, n) {
   const r = await api("GET", `/api/stickies/${id}/rev/${n}`);
   return r.ok ? r.data.rev : null;
 }
-export async function listStickies(q = "", { deleted = false } = {}) {
+// The notes on disk (any chat may attach those). With `deleted`, also this chat's own
+// deleted notes, so they can be brought back; another chat's own notes are never listed.
+export async function listStickies(q = "", { deleted = false, tabId = "" } = {}) {
   const qs = new URLSearchParams();
   if (q) qs.set("q", q);
   if (deleted) qs.set("deleted", "1");
-  const r = await api("GET", `/api/stickies${qs.toString() ? `?${qs}` : ""}`);
-  return r.ok ? r.data.notes || [] : [];
+  const r = await serverApi("GET", `/api/stickies${qs.toString() ? `?${qs}` : ""}`);
+  const out = r.ok ? r.data.notes || [] : [];
+  if (deleted && tabId) {
+    const needle = q.trim().toLowerCase();
+    const mine = (await local.notesOfTab(tabId, { deleted: true }))
+      .filter((n) => !needle || (n.title || "").toLowerCase().includes(needle));
+    out.unshift(...mine);
+  }
+  return out;
 }
 
 // ── Which tab has which ─────────────────────────────────────────────────────────
@@ -341,7 +372,7 @@ export async function applyStickyReply(tabOrId, raw, ctx = {}) {
         try {
           const title = (op.attrs.title || firstHeading(op.body) || "").slice(0, 120);
           const note = await (async () => {
-            const r = await api("POST", "/api/stickies", { title, content: op.body, actor: "model", ...prov });
+            const r = await api("POST", "/api/stickies", { title, content: op.body, actor: "model", ...prov, local: true });
             if (!r.ok) throw new Error(r.data.error || `HTTP ${r.status}`);
             return remember(r.data.note);
           })();
@@ -457,7 +488,14 @@ export async function acceptStickyProposal(op, tabId, model) {
 // skipped (the cache already holds that revision).
 let events = null;
 export function connectStickyEvents() {
-  if (events || typeof EventSource === "undefined") return;
+  if (events) return;
+  // Another window of this browser changed one of this chat's own notes.
+  local.onLocalStickyChange((ev) => {
+    const have = cache.get(ev.id);
+    if (!have) return;
+    if (ev.kind === "purge" || ev.kind === "meta" || have.missing || have.rev !== ev.rev) fetchStickies([ev.id]).catch(() => {});
+  });
+  if (typeof EventSource === "undefined") { events = true; return; }
   let opened = false;
   events = new EventSource("/api/stickies/events");
   events.onmessage = (e) => {
@@ -481,7 +519,7 @@ export async function exportStickies(ids) {
   const out = [];
   for (const id of ids || []) {
     const r = await api("GET", `/api/stickies/${id}/export`);
-    if (r.ok) out.push({ id, title: r.data.note.title, aiWritable: r.data.note.aiWritable, revs: r.data.revs });
+    if (r.ok) out.push({ id, title: r.data.note.title, aiWritable: r.data.note.aiWritable, ...(isLocalSticky(id) ? { local: true } : {}), revs: r.data.revs });
   }
   return out;
 }
@@ -495,17 +533,109 @@ export async function stickyNotesForExport(tab) {
   return ids.map((id) => cache.get(id)).filter((n) => n && !n.missing);
 }
 
-// Recreate an exported conversation's notes here. Returns Map(oldId → id here):
-// the same note already here is reused; a diverged copy gets a new id.
-export async function importStickies(list) {
+// Recreate an exported (or archived) conversation's notes here, for the tab `tabId`.
+// Returns Map(oldId → id here). A conversation's own note always comes back as a new
+// note of that tab; a shared one already on disk is reused, a diverged copy gets a new id.
+export async function importStickies(list, { tabId = "" } = {}) {
   const map = new Map();
   for (const n of list || []) {
     if (!n?.id || !Array.isArray(n.revs)) continue;
-    const r = await api("POST", "/api/stickies/import", { id: n.id, title: n.title, aiWritable: n.aiWritable, revs: n.revs });
+    const r = await api("POST", "/api/stickies/import", n.local
+      ? { local: true, tabId, title: n.title, aiWritable: n.aiWritable, revs: n.revs }
+      : { id: n.id, title: n.title, aiWritable: n.aiWritable, revs: n.revs });
     if (r.ok) { remember(r.data.note); map.set(n.id, r.data.note.id); }
   }
   return map;
 }
+
+// Point a tab at other note ids: its list, open/muted/seen state, the /skill map, and its
+// messages — receipts, ▶ provenance and the tags the model wrote (the model reads those
+// back as history, so they must name the note it will be shown). Copy-on-write: a
+// forked tab's messages may still share these objects with the original's.
+export function remapStickyIds(tab, map) {
+  if (!tab || !map?.size) return;
+  const to = (id) => map.get(id) || id;
+  if (Array.isArray(tab.stickyIds)) tab.stickyIds = [...new Set(tab.stickyIds.map(to))];
+  if (tab.stickyOpen) tab.stickyOpen = to(tab.stickyOpen);
+  if (Array.isArray(tab.stickyMuted)) tab.stickyMuted = tab.stickyMuted.map(to);
+  if (tab.stickySeenByModel) tab.stickySeenByModel = Object.fromEntries(Object.entries(tab.stickySeenByModel).map(([k, v]) => [to(k), v]));
+  if (tab.stickySkill) tab.stickySkill = Object.fromEntries(Object.entries(tab.stickySkill).map(([k, v]) => [k, to(v)]));
+  for (const m of tab.messages || []) {
+    if (Array.isArray(m.stickyOps) && m.stickyOps.some((o) => map.has(o.id))) m.stickyOps = m.stickyOps.map((o) => (map.has(o.id) ? { ...o, id: to(o.id) } : o));
+    if (m.fromSticky?.id && map.has(m.fromSticky.id)) m.fromSticky = { ...m.fromSticky, id: to(m.fromSticky.id) };
+    if (typeof m.content === "string" && m.content.includes('id="')) {
+      let c = m.content;
+      for (const [from, dest] of map) c = c.split(`id="${from}"`).join(`id="${dest}"`);
+      m.content = c;
+    }
+  }
+}
+
+// ── A conversation's own notes vs notes on disk ─────────────────────────────────
+
+// Copy one note with its whole history into a new note of the other kind.
+async function copyAcross(id, toLocal, tabId) {
+  const ex = await api("GET", `/api/stickies/${id}/export`);
+  if (!ex.ok) throw new Error(ex.data.error || `HTTP ${ex.status}`);
+  const body = { title: ex.data.note.title, aiWritable: ex.data.note.aiWritable, revs: ex.data.revs };
+  const r = await api("POST", "/api/stickies/import", toLocal ? { ...body, local: true, tabId } : body);
+  if (!r.ok) throw new Error(r.data.error || `HTTP ${r.status}`);
+  return remember(r.data.note);
+}
+
+// "Save to disk": this chat's note becomes a shared note (same history, a new id), so
+// other chats can attach it. The IndexedDB copy is removed.
+export function shareSticky(tab, id) {
+  return enqueue(async () => {
+    const note = await copyAcross(id, false);
+    const map = new Map([[id, note.id]]);
+    for (const tb of tabsUsing(id)) remapStickyIds(tb, map);
+    if (tab && !tabsUsing(note.id).includes(tab)) remapStickyIds(tab, map);
+    await api("DELETE", `/api/stickies/${id}`);
+    cache.set(id, { id, missing: true });
+    saveTabs();
+    emit(id); emit(note.id);
+    return note;
+  });
+}
+
+// "Make it this chat's own": a shared note becomes this chat's note (same history, a new
+// id). When no other open chat uses the note, the file on disk is deleted for good;
+// otherwise those chats keep the shared one and this chat gets its own copy.
+// → { note, purged, others }
+export function privatizeSticky(tab, id) {
+  return enqueue(async () => {
+    const note = await copyAcross(id, true, tab?.id || "");
+    remapStickyIds(tab, new Map([[id, note.id]]));
+    const others = tabsUsing(id).filter((tb) => tb !== tab).length;
+    let purged = false;
+    if (!others) {
+      const d = await serverApi("DELETE", `/api/stickies/${id}`);
+      purged = d.ok;
+      if (purged) cache.set(id, { id, missing: true });
+    }
+    saveTabs();
+    emit(id); emit(note.id);
+    return { note, purged, others };
+  });
+}
+
+// A forked chat gets its own copies of the original's own notes (shared ones stay shared).
+export async function forkTabStickies(src, dst) {
+  const map = new Map();
+  for (const id of tabStickyIds(src)) {
+    if (!isLocalSticky(id)) continue;
+    try { map.set(id, (await copyAcross(id, true, dst.id)).id); } catch (e) { console.warn("[sticky] fork copy failed:", e); }
+  }
+  remapStickyIds(dst, map);
+}
+
+// A chat closed (or archived and cleared): its own notes go with it. Shared notes stay.
+export async function dropTabStickies(tabId) {
+  await chain;
+  return local.dropTab(tabId).catch(() => 0);
+}
+window.addEventListener("hk-tab-closed", (e) => { if (e.detail?.tabId) dropTabStickies(e.detail.tabId); });
 
 // ── /skill: the prompt workshop's draft lives in a note ─────────────────────────
 

@@ -11,6 +11,7 @@ import { getActiveTab, createTab, closeTab, switchTab, renderTabs, migrateVideoF
 import { t } from './i18n.js';
 import { tabActiveJobCount, cancelTabJobs } from './bg-jobs.js';   // Option B: warn + cancel jobs on archive
 import { initListKeyNav } from './list-keynav.js';
+import { exportStickies, importStickies, remapStickyIds, isLocalSticky, dropTabStickies } from './sticky.js';
 
 // Set by initArchive — lets the star map's inspector jump straight into an archived
 // conversation's read-only preview (open overlay + select + preview in one call).
@@ -171,9 +172,14 @@ export function initArchive() {
       persona: tab.persona,
       tags: tab.tags || [],
       messages: exportMessages,
-      // Sticky notes attached to the chat (the notes stay on disk; retrieving re-attaches).
+      // Sticky notes attached to the chat. Notes saved to disk stay there (retrieving
+      // re-attaches them by id); the chat's own notes live only in this browser, so they
+      // travel inside the archive with their whole history.
       ...(Array.isArray(tab.stickyIds) && tab.stickyIds.length ? { stickyIds: tab.stickyIds } : {}),
+      ...(tab.stickyMuted?.length ? { stickyMuted: tab.stickyMuted } : {}),
     };
+    const ownNotes = (tab.stickyIds || []).filter(isLocalSticky);
+    if (ownNotes.length) data.stickies = await exportStickies(ownNotes);
     // Conversation restored from an archive: on re-archiving, update the original archive file to avoid piling up duplicate copies.
     if (tab.sourceArchive) data.sourceArchive = tab.sourceArchive;
 
@@ -206,6 +212,9 @@ export function initArchive() {
         tab.title = `${t("tab_newChat")} 1`;
         tab.tags = [];
         delete tab.sourceArchive;   // emptied tab is no longer that archive
+        // …nor does it keep that chat's notes (they are in the archive now).
+        for (const k of ["stickyIds", "stickyOpen", "stickyMuted", "stickySeenByModel", "stickySkill"]) delete tab[k];
+        await dropTabStickies(tab.id);
         saveTabs();
         renderTabs();
         const { renderChat } = await import('./chat.js');
@@ -807,8 +816,8 @@ export function initArchive() {
       });
       const data = await res.json();
 
-      (data.results || []).forEach(result => {
-        if (result.error) return;
+      for (const result of data.results || []) {
+        if (result.error) continue;
         const conv = result.data;
         const messages = (conv.messages || []).map(msg => {
           const m = { ...msg };
@@ -827,11 +836,16 @@ export function initArchive() {
         const tab = createTab(conv.title || t("arch_restoredConv"), messages, conv.personality || null);
         if (conv.persona) tab.persona = conv.persona;
         if (conv.tags) tab.tags = conv.tags;
-        if (Array.isArray(conv.stickyIds) && conv.stickyIds.length) tab.stickyIds = conv.stickyIds;
+        if (Array.isArray(conv.stickyIds) && conv.stickyIds.length) {
+          tab.stickyIds = conv.stickyIds;
+          if (Array.isArray(conv.stickyMuted) && conv.stickyMuted.length) tab.stickyMuted = conv.stickyMuted;
+          // The chat's own notes come back as new notes of this tab (retrieving is a copy).
+          if (Array.isArray(conv.stickies) && conv.stickies.length) remapStickyIds(tab, await importStickies(conv.stickies, { tabId: tab.id }));
+        }
         // Option 3: record the source archive so re-archiving updates the original file instead of creating a new one (saveTabs persists this field).
         tab.sourceArchive = result.filename;
         state.tabs.unshift(tab);
-      });
+      }
 
       // Restoring only copies one into a tab; the archive file is always kept (no longer deleted).
       // To delete an archive, use the "delete" button.

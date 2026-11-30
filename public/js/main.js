@@ -19,7 +19,7 @@ import { setDeps as voiceGenSetDeps } from './voice-gen.js';
 import { setRenderChat as translateSetRenderChat, stopTranslation } from './translate.js';
 import { renderChat, sendMessage, setGenerating, regenerateReply, analyzeMedia, generateProactiveReply, markStopping, showSendError, initHighlightUI, retryReplyAt } from './chat.js';
 import { initStickyDock, setStickyDockDeps, relocalizeStickyDock } from './sticky-dock.js';
-import { exportStickies, importStickies, stickyNotesForExport } from './sticky.js';
+import { exportStickies, importStickies, stickyNotesForExport, remapStickyIds } from './sticky.js';
 import { visibleText } from './sticky-protocol.js';
 import { setDeps as urlFetchSetDeps, handleUrlCommand, handleMultiUrlCommand } from './url-fetch.js';
 import { setToolCmdDeps } from './tool-cmd.js';
@@ -1545,14 +1545,13 @@ document.querySelector("#importChat").addEventListener("change", async (event) =
       const resolved = resolveImportedPersonality(data.personality);
       const tab = createTab(data.title || t("msg_importedChatTitle"), messages, resolved.personality);
       if (resolved.persona != null) tab.persona = resolved.persona;
-      // Sticky notes: recreate them here (the same note already here is reused; a copy
-      // that diverged gets a new id), then point the tab and the receipts at them.
+      // Sticky notes: recreate them here (the chat's own notes as new notes of this tab;
+      // a shared note already on disk is reused, a diverged copy gets a new id), then
+      // point the tab, the receipts and the tags in the replies at them.
       if (Array.isArray(data.stickyIds) && data.stickyIds.length) {
-        const map = Array.isArray(data.stickies) ? await importStickies(data.stickies) : new Map();
-        const to = (id) => map.get(id) || id;
-        tab.stickyIds = data.stickyIds.map(to);
-        if (Array.isArray(data.stickyMuted) && data.stickyMuted.length) tab.stickyMuted = data.stickyMuted.map(to);
-        for (const m of messages) for (const op of m.stickyOps || []) if (op.id) op.id = to(op.id);
+        tab.stickyIds = [...data.stickyIds];
+        if (Array.isArray(data.stickyMuted) && data.stickyMuted.length) tab.stickyMuted = [...data.stickyMuted];
+        if (Array.isArray(data.stickies)) remapStickyIds(tab, await importStickies(data.stickies, { tabId: tab.id }));
       }
       state.tabs.unshift(tab);
     } catch (e) {

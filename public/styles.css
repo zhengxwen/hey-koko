@@ -10029,6 +10029,7 @@ body.isResizingComposer {
 .stickyChip.isMuted { opacity: 0.65; border-style: dashed; }
 .stickyChip.isActive.isMuted { opacity: 0.8; }
 .stickyMutedTag { font-size: 10px; margin-left: 4px; }
+.stickySharedTag { font-size: 10px; margin-left: 4px; }
 .stickyPickTools { display: flex; gap: 6px; align-items: center; }
 .stickyPickTools .stickySearch { flex: 1; }
 .stickyPickRow.isDeleted .stickyPickTitle { text-decoration: line-through; opacity: 0.7; }

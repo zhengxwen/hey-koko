@@ -340,6 +340,8 @@ function closeTab(tabId) {
   if (state.tabs[index].locked) return;
   state.tabs.splice(index, 1);
   tabAttachments.delete(tabId);
+  // The chat's own sticky notes (IndexedDB) go with it — sticky.js listens.
+  window.dispatchEvent(new CustomEvent("hk-tab-closed", { detail: { tabId } }));
   if (state.activeTabId === tabId) {
     state.activeTabId = state.tabs[Math.max(0, index - 1)].id;
     // The closed tab's attachments were live in the global state — swap in the
