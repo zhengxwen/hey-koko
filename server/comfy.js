@@ -2334,14 +2334,14 @@ async function proxyComfyModels(req, res) {
         // real video-edit models it must not reject a request that brings no clip.
         const task = h3AllModes(n) ? "hybrid (r2v / t2v)" : isRef ? "(r2v)" : "(t2v / i2v)";
         videoModels.push({ name: n, type: vt,
-          // A graft must not share the stock weight's label — dedupePrecision keeps them
-          // as separate entries (different precisionBase), so identical labels would put
-          // two indistinguishable "MiniMax H3 (r2v)" rows in the picker. Two BETAS of the
-          // graft are the same problem one level down: they are separate entries with
-          // separate recipes, so the beta has to be in the text or the user cannot tell
-          // which row is which. (The picker itself labels from modelMeta → labelForId;
-          // this is the fallback label, kept in step with it on purpose.)
-          label: erosH3(n) ? erosH3Label(erosH3(n)) : `MiniMax H3 ${task}`,
+          // Two weights that share a label are two picker rows nothing can tell apart,
+          // and this family has four kinds of near-twin: the stock partitions, the fused
+          // all-mode builds, one graft per 10Eros beta, and now a finetune of the whole
+          // thing (Sulphur 3). So the label comes from the id — ONE implementation,
+          // the same one the picker uses (modelMeta → labelForId) — rather than being
+          // rebuilt here from the filename and drifting the moment a new member lands.
+          // The task string stays as the fallback for a weight with no id rule yet.
+          label: labelForId(canonicalModelId(n)) || `MiniMax H3 ${task}`,
           // A fused / hybrid weight runs every mode, plain text→video included, so only the
           // stock ref2va partition truly needs a reference (the same rule the handler uses).
           ...(isRef ? { ...(h3AllModes(n) ? {} : { needsImages: 1 }), needsVideo: true, videoOptional: true } : {}) });
