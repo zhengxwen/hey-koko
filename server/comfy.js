@@ -2180,10 +2180,20 @@ function isModelReady(name, group, type) {
     /omnigen/, /pix2pix|instruct.?pix/,              // instruction edit
     /animate/,                                        // animate MOVE (base unet)
     /scail/,                                          // scail replace (base unet)
-    // LTX_MODEL_RE rather than /ltx/ + /sulphur/: Sulphur 2 is LTX family and verified,
-    // while Sulphur 3 is an H3 finetune nobody here has run yet — it must not inherit
-    // the LTX entry's verification. It shows as ⚠️ not-ready until a real run says so.
+    // LTX_MODEL_RE rather than /ltx/ + /sulphur/: Sulphur 2 is LTX family, and Sulphur 3
+    // is an H3 finetune that has to earn its own entry below rather than inherit this
+    // one's verification just for sharing a family word.
     /ti2v.*5b/, /hunyuan/, LTX_MODEL_RE, /phantom/,   // video generators
+    // Sulphur 3 (SulphurAI's H3 finetune) — verified on the Spark, bf16, 2026-11-30,
+    // 864x480 x124 at seed 777, both halves of its recipe:
+    //   no LoRA  20 steps res_multistep, no sigma shift   263.2 s
+    //   + the 4-step fl2v turbo LoRA (euler, shift 6/3)    84.5 s   = 3.12x
+    // Both decoded to h264 + AAC stereo 32 kHz, 124 frames at 24 fps, neither clipped
+    // (peaks -17.4 dB and -31.7 dB). The second run is the one worth having: Sulphur 3 is
+    // UNDISTILLED, so unlike 10Eros and the fused builds it is a legal host for a turbo
+    // LoRA, and the mount is what makes it usable at this size. Its ref2va cut is NOT
+    // covered — the vendor marks it "not trained" — and only the fl2va side ran here.
+    SULPHUR3_RE,
     // MiniMax H3 — BOTH weight files verified end-to-end through buildMiniMaxH3 (Aug 2026):
     // fl2va (t2v / i2v / first-last-frame) and ref2va (reference-driven). The ref2va pass
     // also settles the autogrow question: a wrong slot key reaches execute() as a stray
