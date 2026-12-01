@@ -116,7 +116,7 @@ export async function generateSpeech(parsed, tabId = state.activeTabId, insertIn
   sink.start("audio", t("msg_generatingAudio"));
 
   try {
-    const ttsBody = { text: speakText, voice, rate, timeout: 180 };
+    const ttsBody = { text: speakText, voice, rate, timeout: 180, sealed: getTab(tabId)?.vault || undefined };   // encryption.md
     if (parsed.design) ttsBody.design = parsed.design;
     // Option B: a background /voice job runs on the SERVER queue (survives reload);
     // ttsFetch returns a Response-like {ok,json} so the handling below is unchanged.

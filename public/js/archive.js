@@ -74,6 +74,11 @@ export function initArchive() {
       alert(t("archive_locked"));
       return;
     }
+    // The archive is plain text on disk; an encrypted chat stays where it is (sealed).
+    if (tab.vault) {
+      alert(t("vault_archiveBlocked"));
+      return;
+    }
     if (!tab.messages || tab.messages.length === 0) {
       alert(t("archive_empty"));
       return;

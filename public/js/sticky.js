@@ -3,10 +3,13 @@
 
 // Sticky notes — the data side: a cache of the notes, which tab has which attached, what
 // the model is shown each turn, and what happens to a reply that carries sticky tags.
-// Two kinds share one interface: a conversation's own notes (the default) live in this
-// browser's IndexedDB (sticky-local.js, ids "l…"); notes saved to disk (server/stickies.js,
-// ids "s…") can be attached to several chats. `api()` routes by id, so nothing above it
-// cares which kind a note is. The dock UI lives in sticky-dock.js; the tag grammar in
+// Three kinds share one interface: a conversation's own notes (the default) live in this
+// browser's IndexedDB (sticky-local.js, ids "l…"); an ENCRYPTED conversation's own notes
+// are sealed on the server (server/stickies.js vault store, ids "v…", encryption.md §4.2);
+// notes saved to disk (server/stickies.js, ids "s…") can be attached to several chats.
+// `api()` routes by id, so nothing above it cares which kind a note is. An encrypted chat
+// only ever holds "v…" notes: its own notes become "v…" when it is encrypted, and a shared
+// note attached to it is attached as an encrypted copy. The dock UI lives in sticky-dock.js; the tag grammar in
 // sticky-protocol.js. Plan: ~/.hey-koko/plans/sticky-notes.md.
 
 import { state } from './state.js';
@@ -41,11 +44,22 @@ export const isStickyMuted = (tab, id) => tabMuted(tab).includes(id);
 export const sentStickies = (tab) => liveStickies(tab).filter((n) => !isStickyMuted(tab, n.id));
 
 export const isLocalSticky = local.isLocalStickyId;
+export const isVaultSticky = (id) => /^v[0-9a-f]{8}$/.test(String(id || ""));
+// "This chat's own note" — either kind (no 💾 mark, closes with the chat).
+export const isOwnSticky = (id) => isLocalSticky(id) || isVaultSticky(id);
 const LOCAL_URL_RE = /^\/api\/stickies\/l[0-9a-f]{8}(\/|\?|$)/;
+const VAULT_URL_RE = /^\/api\/stickies\/v[0-9a-f]{8}(\/|\?|$)/;
+// Body flags for a new note owned by `tabId`'s chat: sealed if that chat is encrypted.
+const ownKind = (tabId) => (tabOf(tabId || state.activeTabId)?.vault ? { vault: true } : { local: true });
 
 // One request. A conversation's own note (and creating/importing one: `local: true` in
-// the body) is answered from IndexedDB; everything else goes to the server.
+// the body) is answered from IndexedDB; an encrypted chat's own note (`vault: true`) by
+// the server's sealed store; everything else by the server's shared store.
 async function api(method, url, body) {
+  if (VAULT_URL_RE.test(url) || (body?.vault && (url === "/api/stickies" || url === "/api/stickies/import"))) {
+    const { vault: _, local: __, ...rest } = body || {};
+    return serverApi(method, url.replace(/^\/api\/stickies/, "/api/vault/stickies"), body !== undefined ? rest : undefined);
+  }
   if (LOCAL_URL_RE.test(url) || (body?.local && (url === "/api/stickies" || url === "/api/stickies/import"))) {
     const { local: _, ...rest } = body || {};
     return local.handle(method, url, rest);
@@ -74,9 +88,14 @@ function remember(note) {
 export async function fetchStickies(ids) {
   const want = [...new Set(ids.filter(Boolean))];
   if (!want.length) return [];
-  const mine = want.filter(isLocalSticky), shared = want.filter((id) => !isLocalSticky(id));
+  const mine = want.filter(isLocalSticky), sealed = want.filter(isVaultSticky), shared = want.filter((id) => !isOwnSticky(id));
   const got = { notes: [], missing: [] };
   if (mine.length) { const r = await local.getMany(mine); got.notes.push(...r.notes); got.missing.push(...r.missing); }
+  // Locked (423): leave those out entirely — not "missing", just not readable right now.
+  if (sealed.length) {
+    const r = await serverApi("GET", `/api/vault/stickies?ids=${encodeURIComponent(sealed.join(","))}`);
+    if (r.ok) { got.notes.push(...(r.data.notes || [])); got.missing.push(...(r.data.missing || [])); }
+  }
   if (shared.length) {
     const r = await serverApi("GET", `/api/stickies?ids=${encodeURIComponent(shared.join(","))}`);
     if (r.ok) { got.notes.push(...(r.data.notes || [])); got.missing.push(...(r.data.missing || [])); }
@@ -119,7 +138,7 @@ export async function fetchSticky(id) {
 // A new note belongs to its conversation (IndexedDB) unless `shared` asks for one on disk.
 export function createSticky({ title = "", content = "", actor = "user", shared = false, ...prov } = {}) {
   return enqueue(async () => {
-    const r = await api("POST", "/api/stickies", { title, content, actor, ...prov, ...(shared ? {} : { local: true }) });
+    const r = await api("POST", "/api/stickies", { title, content, actor, ...prov, ...(shared ? {} : ownKind(prov.tabId)) });
     if (!r.ok) throw new Error(r.data.error || `HTTP ${r.status}`);
     return remember(r.data.note);
   });
@@ -172,14 +191,27 @@ export async function listStickies(q = "", { deleted = false, tabId = "" } = {})
   const out = r.ok ? r.data.notes || [] : [];
   if (deleted && tabId) {
     const needle = q.trim().toLowerCase();
-    const mine = (await local.notesOfTab(tabId, { deleted: true }))
-      .filter((n) => !needle || (n.title || "").toLowerCase().includes(needle));
-    out.unshift(...mine);
+    const own = tabOf(tabId)?.vault
+      ? ((await serverApi("GET", `/api/vault/stickies?deleted=1&tabId=${encodeURIComponent(tabId)}`)).data.notes || []).filter((n) => n.deleted)
+      : await local.notesOfTab(tabId, { deleted: true });
+    out.unshift(...own.filter((n) => !needle || (n.title || "").toLowerCase().includes(needle)));
   }
   return out;
 }
 
 // ── Which tab has which ─────────────────────────────────────────────────────────
+
+// Attach from the picker: an encrypted chat gets a sealed copy of a shared note (the
+// model could otherwise write the chat's secrets into a plain file other chats read).
+export async function attachStickyToTab(tab, id, opts) {
+  if (tab?.vault && !isVaultSticky(id)) {
+    const copy = await enqueue(() => copyAcross(id, "vault", tab.id));
+    attachSticky(tab, copy.id, opts);
+    return copy.id;
+  }
+  attachSticky(tab, id, opts);
+  return id;
+}
 
 export function attachSticky(tab, id, { open = true } = {}) {
   if (!tab || !id) return;
@@ -372,7 +404,7 @@ export async function applyStickyReply(tabOrId, raw, ctx = {}) {
         try {
           const title = (op.attrs.title || firstHeading(op.body) || "").slice(0, 120);
           const note = await (async () => {
-            const r = await api("POST", "/api/stickies", { title, content: op.body, actor: "model", ...prov, local: true });
+            const r = await api("POST", "/api/stickies", { title, content: op.body, actor: "model", ...prov, ...ownKind(tab?.id) });
             if (!r.ok) throw new Error(r.data.error || `HTTP ${r.status}`);
             return remember(r.data.note);
           })();
@@ -519,7 +551,8 @@ export async function exportStickies(ids) {
   const out = [];
   for (const id of ids || []) {
     const r = await api("GET", `/api/stickies/${id}/export`);
-    if (r.ok) out.push({ id, title: r.data.note.title, aiWritable: r.data.note.aiWritable, ...(isLocalSticky(id) ? { local: true } : {}), revs: r.data.revs });
+    // An encrypted chat's own note exports as a chat's own note: it comes back as one.
+    if (r.ok) out.push({ id, title: r.data.note.title, aiWritable: r.data.note.aiWritable, ...(isOwnSticky(id) ? { local: true } : {}), revs: r.data.revs });
   }
   return out;
 }
@@ -573,12 +606,12 @@ export function remapStickyIds(tab, map) {
 
 // ── A conversation's own notes vs notes on disk ─────────────────────────────────
 
-// Copy one note with its whole history into a new note of the other kind.
-async function copyAcross(id, toLocal, tabId) {
+// Copy one note with its whole history into a new note of kind "local" | "vault" | "shared".
+async function copyAcross(id, kind, tabId) {
   const ex = await api("GET", `/api/stickies/${id}/export`);
   if (!ex.ok) throw new Error(ex.data.error || `HTTP ${ex.status}`);
   const body = { title: ex.data.note.title, aiWritable: ex.data.note.aiWritable, revs: ex.data.revs };
-  const r = await api("POST", "/api/stickies/import", toLocal ? { ...body, local: true, tabId } : body);
+  const r = await api("POST", "/api/stickies/import", kind === "shared" ? body : { ...body, [kind]: true, tabId });
   if (!r.ok) throw new Error(r.data.error || `HTTP ${r.status}`);
   return remember(r.data.note);
 }
@@ -587,7 +620,7 @@ async function copyAcross(id, toLocal, tabId) {
 // other chats can attach it. The IndexedDB copy is removed.
 export function shareSticky(tab, id) {
   return enqueue(async () => {
-    const note = await copyAcross(id, false);
+    const note = await copyAcross(id, "shared");
     const map = new Map([[id, note.id]]);
     for (const tb of tabsUsing(id)) remapStickyIds(tb, map);
     if (tab && !tabsUsing(note.id).includes(tab)) remapStickyIds(tab, map);
@@ -605,7 +638,7 @@ export function shareSticky(tab, id) {
 // → { note, purged, others }
 export function privatizeSticky(tab, id) {
   return enqueue(async () => {
-    const note = await copyAcross(id, true, tab?.id || "");
+    const note = await copyAcross(id, tab?.vault ? "vault" : "local", tab?.id || "");
     remapStickyIds(tab, new Map([[id, note.id]]));
     const others = tabsUsing(id).filter((tb) => tb !== tab).length;
     let purged = false;
@@ -624,8 +657,8 @@ export function privatizeSticky(tab, id) {
 export async function forkTabStickies(src, dst) {
   const map = new Map();
   for (const id of tabStickyIds(src)) {
-    if (!isLocalSticky(id)) continue;
-    try { map.set(id, (await copyAcross(id, true, dst.id)).id); } catch (e) { console.warn("[sticky] fork copy failed:", e); }
+    if (!isOwnSticky(id)) continue;
+    try { map.set(id, (await copyAcross(id, isVaultSticky(id) ? "vault" : "local", dst.id)).id); } catch (e) { console.warn("[sticky] fork copy failed:", e); }
   }
   remapStickyIds(dst, map);
 }
@@ -635,7 +668,43 @@ export async function dropTabStickies(tabId) {
   await chain;
   return local.dropTab(tabId).catch(() => 0);
 }
-window.addEventListener("hk-tab-closed", (e) => { if (e.detail?.tabId) dropTabStickies(e.detail.tabId); });
+window.addEventListener("hk-tab-closed", (e) => {
+  if (!e.detail?.tabId) return;
+  dropTabStickies(e.detail.tabId);
+  if (e.detail.vault) serverApi("POST", "/api/vault/stickies/drop", { tabId: e.detail.tabId }).catch(() => {});
+});
+
+// ── Encrypting / decrypting a chat moves its notes along (js/vault.js events) ────
+
+// toVault: its own notes ("l…") become sealed ones, and a shared note it uses becomes a
+// sealed copy for this chat (other chats keep the shared one). Back: "v…" → "l…".
+async function moveTabStickies(tabId, toVault) {
+  const tab = tabOf(tabId);
+  if (!tab) return;
+  const map = new Map();
+  await enqueue(async () => {
+    for (const id of tabStickyIds(tab)) {
+      const from = isVaultSticky(id) ? "vault" : isLocalSticky(id) ? "local" : "shared";
+      if (toVault ? from === "vault" : from !== "vault") continue;
+      try {
+        const note = await copyAcross(id, toVault ? "vault" : "local", tab.id);
+        map.set(id, note.id);
+        if (from !== "shared") { await api("DELETE", `/api/stickies/${id}`); cache.set(id, { id, missing: true }); }
+      } catch (e) { console.warn("[sticky] could not move a note along:", e); }
+    }
+  });
+  if (!map.size) return;
+  remapStickyIds(tab, map);
+  saveTabs();
+  for (const [a, b] of map) { emit(a); emit(b); }
+}
+window.addEventListener("hk-tab-encrypted", (e) => { if (e.detail?.tabId) moveTabStickies(e.detail.tabId, true); });
+window.addEventListener("hk-tab-decrypted", (e) => { if (e.detail?.tabId) moveTabStickies(e.detail.tabId, false); });
+// Locked: decrypted notes leave this page's memory too.
+window.addEventListener("hk-vault-locked", () => {
+  for (const id of [...cache.keys()]) if (isVaultSticky(id)) { cache.delete(id); emit(id); }
+  for (const k of [...revText.keys()]) if (isVaultSticky(k.split("@")[0])) revText.delete(k);
+});
 
 // ── /skill: the prompt workshop's draft lives in a note ─────────────────────────
 

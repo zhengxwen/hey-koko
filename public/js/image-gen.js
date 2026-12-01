@@ -1848,6 +1848,7 @@ export async function generateVideo(parsed, model, tabId = state.activeTabId, in
   // a chunked Wan Animate render; ignored otherwise.
   const requestVideo = (perOptions, extra, isFirstSubRun) => {
     const vbody = {
+      sealed: getTab(tabId)?.vault || undefined,   // encryption.md: an encrypted chat's output is filed sealed
       model,
       prompt: comfyPositive(videoPrompt, parsed.positivePrompt),
       negative_prompt: comfyNegative(parsed.negativePrompt),
@@ -2105,6 +2106,7 @@ export async function generateMesh(parsed, model, tabId = state.activeTabId, ins
 
   const requestMesh = (perOptions, isFirstSubRun) => {
     const mbody = {
+      sealed: getTab(tabId)?.vault || undefined,   // encryption.md: an encrypted chat's output is filed sealed
       model,
       prompt: (parsed.prompt || "").trim(), // decorative — the mesh graphs read no text
       options: perOptions,
@@ -2267,6 +2269,7 @@ export async function generateMusic(parsed, model, tabId = state.activeTabId, in
 
   const requestSong = (perOptions, isFirstSubRun) => {
     const body = {
+      sealed: getTab(tabId)?.vault || undefined,   // encryption.md: an encrypted chat's output is filed sealed
       model,
       prompt: (parsed.prompt || "").trim(),
       options: perOptions,
@@ -2561,6 +2564,7 @@ export async function generateImage(parsedInput, tabId = state.activeTabId, inse
         const reqTimeout = refImages ? Math.max(baseTimeout, 300) : baseTimeout;
 
         const reqBody = {
+      sealed: getTab(tabId)?.vault || undefined,   // encryption.md: an encrypted chat's output is filed sealed
           model: activeModel,
           prompt: comfyPositive(prompt, parsed.positivePrompt),
           negative_prompt: comfyNegative(parsed.negativePrompt),

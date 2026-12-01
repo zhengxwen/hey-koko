@@ -461,6 +461,7 @@ async function synthesize(req, res) {
         model: `${engine}:${voice}`, prompt: text,
         ...(design ? { voiceDesign: String(design.description || "").slice(0, 500) } : {}),
         conversationId: body.conversationId, msgId: body.msgId,
+        sealed: !!body.sealed || undefined,   // an encrypted chat's audio → filed encrypted
       } }]);
     } catch (err) { console.error(`[gallery] tts tee failed: ${err.message}`); }
     sendJson(res, 200, { audio: b64, mediaIds, mime });

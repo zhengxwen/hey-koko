@@ -298,15 +298,37 @@ function saveChatMessage(message) {
 
 let _saveTimer = null;
 
-function _serializeTabs() {
-  return state.tabs.map((tab) => ({
+// Runtime-only bookkeeping of an encrypted tab (js/vault.js) — never persisted anywhere.
+const VAULT_RUNTIME_KEYS = ["_vaultLoaded", "_vaultRev", "_vaultSaved"];
+
+/** One tab as it is stored: the whole conversation, runtime fields dropped. */
+export function serializeTab(tab) {
+  const out = {
     ...tab,
     messages: tab.messages.map(saveChatMessage),
     tags: tab.tags || [],
     personality: tab.personality || DEFAULT_PERSONALITY,
     persona: tab.persona || resolvePersonaText(tab.personality),
-  }));
+  };
+  for (const k of VAULT_RUNTIME_KEYS) delete out[k];
+  return out;
 }
+
+// An encrypted tab reaches IndexedDB only as a stub — its id, the flag, nothing it says.
+// The conversation itself is sealed on the server (js/vault.js → /api/vault/tabs).
+function vaultStub(tab) {
+  return { id: tab.id, vault: true, title: "", messages: [], tags: [], personality: DEFAULT_PERSONALITY, persona: "" };
+}
+
+function _serializeTabs() {
+  return state.tabs.map((tab) => (tab.vault ? vaultStub(tab) : serializeTab(tab)));
+}
+
+// js/vault.js registers here: every save of the tab list also schedules the encrypted
+// tabs' own (server-side) save. A hook rather than an import, to keep vault.js out of
+// this module's import graph.
+let _vaultSaveHook = null;
+export function setVaultSaveHook(fn) { _vaultSaveHook = fn; }
 
 export function saveTabs() {
   if (_saveTimer) clearTimeout(_saveTimer);
@@ -316,6 +338,7 @@ export function saveTabs() {
       console.error("[saveTabs] IndexedDB write failed:", err);
     });
   }, 300);
+  if (_vaultSaveHook) _vaultSaveHook();
 }
 
 // Persist immediately and RETURN the promise so the caller can await + catch a
@@ -324,6 +347,7 @@ export function saveTabs() {
 // any pending debounced write so the two don't race.
 export function saveTabsNow() {
   if (_saveTimer) { clearTimeout(_saveTimer); _saveTimer = null; }
+  if (_vaultSaveHook) _vaultSaveHook();
   return dbSaveTabs(_serializeTabs(), state.activeTabId);
 }
 

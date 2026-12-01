@@ -24,6 +24,11 @@ let mixedIndex = -1;
 let mixedOnClose = null; // caller's "you ended on this one" hook, see openMediaViewer
 let imgViewer = null;    // { open, close }, filled in by initLightbox
 let vidViewer = null;    // …and by initVideoLightbox
+// Locking encrypted content closes any viewer: it may be showing an encrypted chat's media.
+window.addEventListener("hk-vault-locked", () => {
+  try { imgViewer?.close(); } catch { /* not open */ }
+  try { vidViewer?.close(); } catch { /* not open */ }
+});
 
 function openMixedAt(i) {
   if (!mixed || !mixed.length) return;

@@ -48,9 +48,11 @@ function toGallery(kind, arr, mime, meta) {
   // The artifact still comes back in the response; it just isn't filed.
   if (comfyCtx.getStore()?.noGallery) return undefined;
   try {
+    // `sealed`: the render belongs to an encrypted chat → filed encrypted (gallery.js).
+    const sealed = !!comfyCtx.getStore()?.sealed;
     const ids = gallery.recordMany(arr.map((b64, i) => ({
       kind, b64, mime: mime || sniffImageMime(b64),
-      meta: { ...meta, batchIndex: i },
+      meta: { ...meta, batchIndex: i, ...(sealed ? { sealed: true } : {}) },
     })));
     return ids.some(Boolean) ? ids : undefined;
   } catch (err) {
@@ -9820,6 +9822,35 @@ async function waitForOutputs(promptId, signal, deadline) {
   throw Object.assign(new Error("timeout"), { name: "AbortError" });
 }
 
+// Encrypted chats (encryption.md §4.4): the save nodes write to ComfyUI's temp/ instead
+// of output/ — SaveImage becomes PreviewImage, VHS_VideoCombine gets save_output:false.
+// SaveVideo/SaveAudio/SaveGLB have no temp twin and are left alone. Returns the ids of
+// the nodes that now write to temp/, so the collector keeps their results.
+function routeOutputsToTemp(wf) {
+  const ids = new Set();
+  for (const [id, n] of Object.entries(wf || {})) {
+    if (!n || typeof n !== "object" || !n.inputs) continue;
+    if (n.class_type === "SaveImage") {
+      wf[id] = { ...n, class_type: "PreviewImage", inputs: { images: n.inputs.images } };
+      ids.add(id);
+    } else if (n.class_type === "VHS_VideoCombine") {
+      n.inputs.save_output = false;
+      ids.add(id);
+    }
+  }
+  return ids;
+}
+
+// Remove a finished prompt (its workflow, prompt text and output list) from ComfyUI's
+// /history, which lives in that server's memory. Best effort.
+function forgetPrompt(promptId) {
+  if (!promptId) return;
+  fetch(`${currentComfyUrl()}/history`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ delete: [promptId] }),
+  }).catch(() => { /* the box went away; nothing to clean */ });
+}
+
 // ── Several /imagine lines on MiniMax H3 → one continuous video ─────────────────
 // Each line is one segment; segment k+1 picks up where segment k ends, with the last 22
 // frames and 1 s of sound carried across in the latent (ComfyUI-H3-Motion-Context). This
@@ -10049,7 +10080,7 @@ async function generateComfyImage(req, res) {
     const body = await readBody(req);
     // Target the ComfyUI endpoint this job was routed to (parallel lanes); default global.
     // `noGallery` rides along in the same per-request store — see toGallery.
-    comfyCtx.enterWith({ comfyUrl: normComfyUrl(body.comfyUrl) || config.comfyUrl, noGallery: !!body.noGallery });
+    comfyCtx.enterWith({ comfyUrl: normComfyUrl(body.comfyUrl) || config.comfyUrl, noGallery: !!body.noGallery, sealed: !!body.sealed });
     // Several /imagine lines on MiniMax H3 → one continuous video (runH3Chain).
     if (Array.isArray(body.h3Chain) && body.h3Chain.length) { await runH3Chain(body, res); return; }
     const { prompt, negative_prompt, options, images, mask, sourceVideo, sourceVideoName, sourceVideoMime, sourceVideoWidth, sourceVideoHeight, sourceVideoFrames, sourceVideoFps, sourceAudio, sourceAudioName, sourceAudioMime, sourceAudioDuration, continueVideoName, refImageWidth, refImageHeight, timeout: reqTimeout, clientId: bodyClientId } = body;
@@ -12427,6 +12458,13 @@ async function generateComfyImage(req, res) {
         execWatcher = watchComfyExecuted(clientId, new Set(segmentMerge.saveNodeIds));
       }
 
+      // An encrypted chat's render: keep its results out of the GPU box's output folder
+      // where ComfyUI allows it (temp/ is emptied on every ComfyUI start), and drop the
+      // prompt from /history once the files are fetched. Chunked graphs keep their saves:
+      // their merge reads the segments back by output type.
+      const sealedReq = !!comfyCtx.getStore()?.sealed;
+      const tempOut = sealedReq && !segmentMerge ? routeOutputsToTemp(workflow) : null;
+
       // Queue the prompt.
       const queueResp = await fetch(`${currentComfyUrl()}/prompt`, {
         method: "POST",
@@ -12517,7 +12555,8 @@ async function generateComfyImage(req, res) {
         // SaveAudio/SaveAudioMP3 report under `audio` — all the same
         // {filename,subfolder,type} shape for /view.
         for (const img of [...(outputs[nodeId].images || []), ...(outputs[nodeId].gifs || []), ...(outputs[nodeId]["3d"] || []), ...(outputs[nodeId].audio || [])]) {
-          if (img.type === "temp") continue; // skip previews, keep final outputs
+          // Skip previews, keep final outputs — a save node WE moved to temp/ is final.
+          if (img.type === "temp" && !(tempOut && tempOut.has(nodeId))) continue;
           const params = new URLSearchParams({
             filename: img.filename,
             subfolder: img.subfolder || "",
@@ -12570,6 +12609,9 @@ async function generateComfyImage(req, res) {
           break;
         }
       }
+
+      // Every file is in hand: an encrypted chat's prompt leaves ComfyUI's /history now.
+      if (sealedReq) forgetPrompt(promptId);
 
       // Interpolation exact-fps pass: RIFE/FILM only multiply by an integer, so the interpolated
       // fps (videoDims.fps) overshoots the user's target. ffmpeg-resample the output DOWN

@@ -300,7 +300,10 @@ export async function executeTool(name, args) {
     case "list_chrome_tabs": return await listChromeTabs();
     case "read_chrome_page": return await readChromePage(args.tab || "");
     case "set_reminder": return setReminder(args.when, args.text);
-    case "remember_fact": return rememberFact(args.fact);
+    case "remember_fact":
+      // Not offered in an encrypted chat (activeToolSchemas); refuse a call made anyway.
+      if (state.tabs.find((tb) => tb.id === state.activeTabId)?.vault) return "remember_fact is not available in an encrypted chat.";
+      return rememberFact(args.fact);
     default: return `Unknown tool: ${name}`;
   }
 }
@@ -342,8 +345,11 @@ export function setToolEnabled(name, on) {
 
 // The tool set actually offered to the model: TOOL_SCHEMAS minus the disabled ones.
 export function activeToolSchemas() {
-  return TOOL_SCHEMAS.filter((t) => isToolEnabled(t.function.name));
+  // An encrypted chat never copies itself into the (unencrypted) long-term memory list.
+  const vault = !!state.tabs.find((tb) => tb.id === state.activeTabId)?.vault;
+  return TOOL_SCHEMAS.filter((t) => isToolEnabled(t.function.name) && !(vault && VAULT_BLOCKED_TOOLS.has(t.function.name)));
 }
+const VAULT_BLOCKED_TOOLS = new Set(["remember_fact"]);
 
 // Whether a reply should go through the agent loop: the master toggle is on AND at
 // least one tool survives the per-tool opt-outs (an empty tools array is pointless).

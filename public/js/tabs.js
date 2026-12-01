@@ -78,15 +78,23 @@ export function migrateVideoFields(m) {
 }
 
 function backfillMessageIds(tabs) {
-  for (const tab of tabs) {
-    if (!Array.isArray(tab.messages)) continue;
-    for (const m of tab.messages) {
-      if (m && !m.id) m.id = genId();
-      migrateImageFields(m);
-    }
-  }
+  for (const tab of tabs) normalizeLoadedTab(tab);
   return tabs;
 }
+
+/** Ids + field migrations for a tab just read from storage (IndexedDB or the vault). */
+export function normalizeLoadedTab(tab) {
+  if (!tab || !Array.isArray(tab.messages)) return tab;
+  for (const m of tab.messages) {
+    if (m && !m.id) m.id = genId();
+    migrateImageFields(m);
+  }
+  return tab;
+}
+
+// An encrypted tab (js/vault.js) whose content is not in memory: either the vault is
+// locked, or it has not been read back yet. Only its id is known.
+export const isSealedTab = (tab) => !!(tab && tab.vault && !tab._vaultLoaded);
 
 // renderChat will be set from main.js to avoid circular dependency
 let _renderChat = null;
@@ -106,6 +114,8 @@ export function renderAttachments() { if (_renderAttachments) _renderAttachments
 // switch around. Deliberately NOT persisted to IndexedDB — these hold File
 // objects and heavy base64, and should not survive a reload.
 const tabAttachments = new Map();
+/** Drop a tab's stashed composer attachments (an encrypted tab being sealed). */
+export function forgetTabAttachments(tabId) { tabAttachments.delete(tabId); }
 
 export function createTab(title, messages = [], personality = null) {
   return {
@@ -243,11 +253,16 @@ export function switchTab(tabId) {
   }
 }
 
+function lockedPlaceholder(tab) {
+  if (isSealedTab(tab)) return t("vault_lockedPlaceholder");
+  return t("input_lockedPlaceholder");
+}
+
 function updateLockedState() {
   const tab = getActiveTab();
-  const locked = !!(tab && tab.locked);
+  const locked = !!(tab && (tab.locked || isSealedTab(tab)));
   dom.messageInput.disabled = locked;
-  dom.messageInput.placeholder = locked ? t("input_lockedPlaceholder") : t("input_placeholder", { name: composerAiName() });
+  dom.messageInput.placeholder = locked ? lockedPlaceholder(tab) : t("input_placeholder", { name: composerAiName() });
   dom.sendButton.disabled = locked;
   dom.fileInput.disabled = locked;
   dom.chatForm.classList.toggle("isLocked", locked);
@@ -265,7 +280,7 @@ export function clearSelectedImage() {
   dom.imagePreview.hidden = true;
   // Drop the image-editing hint placeholder once no image is staged.
   const tab = getActiveTab();
-  dom.messageInput.placeholder = tab && tab.locked ? t("input_lockedPlaceholder") : t("input_placeholder", { name: composerAiName() });
+  dom.messageInput.placeholder = tab && (tab.locked || isSealedTab(tab)) ? lockedPlaceholder(tab) : t("input_placeholder", { name: composerAiName() });
 }
 
 export function clearSelectedFile() {
@@ -300,7 +315,7 @@ function finishRename(tab, input) {
 // and the rename button. Always targets the LIVE title node so a late re-render
 // can't drop the input into detached DOM.
 function startTabRename(tab) {
-  if (tab.locked) return;
+  if (tab.locked || isSealedTab(tab)) return;
   const liveTitle = dom.chatTabsEl.querySelector(`.chatTab[data-tab-id="${tab.id}"] .tabTitle`);
   if (!liveTitle || !liveTitle.isConnected) return;
   const targetContent = liveTitle.parentElement;
@@ -338,10 +353,12 @@ function closeTab(tabId) {
   const index = state.tabs.findIndex((tab) => tab.id === tabId);
   if (index < 0) return;
   if (state.tabs[index].locked) return;
+  const wasVault = !!state.tabs[index].vault;
   state.tabs.splice(index, 1);
   tabAttachments.delete(tabId);
-  // The chat's own sticky notes (IndexedDB) go with it — sticky.js listens.
-  window.dispatchEvent(new CustomEvent("hk-tab-closed", { detail: { tabId } }));
+  // The chat's own sticky notes (IndexedDB) go with it — sticky.js listens; an encrypted
+  // chat's sealed copy too — vault.js listens.
+  window.dispatchEvent(new CustomEvent("hk-tab-closed", { detail: { tabId, vault: wasVault } }));
   if (state.activeTabId === tabId) {
     state.activeTabId = state.tabs[Math.max(0, index - 1)].id;
     // The closed tab's attachments were live in the global state — swap in the
@@ -564,7 +581,10 @@ export function renderTabs() {
     tabButton.role = "tab";
     tabButton.tabIndex = 0;
     tabButton.setAttribute("aria-selected", tab.id === state.activeTabId ? "true" : "false");
-    tabButton.title = tab.title;
+    const sealed = isSealedTab(tab);
+    tabButton.title = sealed ? t("vault_tabSealedTip") : tab.vault ? `${t("vault_tabTip")} · ${tab.title}` : tab.title;
+    if (tab.vault) tabButton.classList.add("isVault");
+    if (sealed) tabButton.classList.add("isSealed");
     tabButton.draggable = true;
     tabButton.dataset.index = index;
     tabButton.dataset.tabId = tab.id;
@@ -621,7 +641,14 @@ export function renderTabs() {
 
     const title = document.createElement("span");
     title.className = "tabTitle";
-    title.textContent = tab.title;
+    title.textContent = sealed ? t("vault_tabSealed") : tab.title;
+    if (tab.vault) {
+      const mark = document.createElement("span");
+      mark.className = "tabVaultMark";
+      mark.textContent = "🔐";
+      mark.setAttribute("aria-hidden", "true");
+      title.prepend(mark);
+    }
     title.addEventListener("dblclick", (event) => {
       event.stopPropagation();
       if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
@@ -699,6 +726,8 @@ export function renderTabs() {
       } else {
         closeButton.addEventListener("click", (event) => {
           event.stopPropagation();
+          // Closing deletes the sealed copy too, which needs the unlock — ask for it first.
+          if (sealed) { window.dispatchEvent(new CustomEvent("hk-vault-unlock-request")); return; }
           const nActive = tabActiveJobCount(tab.id);
           if (nActive > 0) {
             if (!confirm(t("bg_closeActiveJobs", { n: nActive }))) return;
@@ -718,7 +747,7 @@ export function renderTabs() {
     renameButton.title = t("tabs_renameChat");
     renameButton.setAttribute("aria-label", t("tabs_renameChat"));
     renameButton.textContent = "✎";
-    if (tab.locked) {
+    if (tab.locked || sealed) {
       renameButton.disabled = true;
     } else {
       renameButton.addEventListener("click", (event) => {
@@ -733,7 +762,7 @@ export function renderTabs() {
     tagButton.title = t("lib_tagManageTitle");
     tagButton.setAttribute("aria-label", t("lib_tagManageTitle"));
     tagButton.textContent = "🏷";
-    if (tab.locked) {
+    if (tab.locked || sealed) {
       tagButton.disabled = true;
     } else {
       tagButton.addEventListener("click", (event) => {

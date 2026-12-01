@@ -38,6 +38,7 @@ process.on("uncaughtException", (err) => {
 const http = require("http");
 const config = require("./server/config");
 const { sendJson, serveStatic, readBody } = require("./server/utils");
+const { refusalReason, detectTailnetName } = require("./server/request-guard");   // Host/Origin check on every request
 const { proxyOllamaChat, proxyOllamaTags, proxyOllamaShow } = require("./server/chat");
 const claude = require("./server/claude");
 const openai = require("./server/openai");
@@ -65,14 +66,30 @@ const skills = require("./server/skills");   // model prompt-writing guides for 
 const feeds = require("./server/feeds");    // news-feeds.md: news subscription library
 const comfyRelay = require("./server/comfy-relay"); // ComfyUI progress socket + Stop, bridged same-origin
 const stickies = require("./server/stickies");    // sticky notes: shared Markdown docs the AI edits in place
+const vault = require("./server/vault");          // encryption.md: keyring, unlock sessions, sealed files
+const vaultTabs = require("./server/vault-tabs"); // encrypted chat tabs
 
 console.log("[hey-koko] All modules loaded, starting server...");
 
 const server = http.createServer((req, res) => {
+  // DNS rebinding + CSRF guard (server/request-guard.js): before anything else.
+  const refused = refusalReason(req);
+  if (refused) {
+    sendJson(res, 403, { error: refused });
+    return;
+  }
+
   // Health check endpoint
   if (req.method === "GET" && req.url === "/health") {
     sendJson(res, 200, { status: "ok" });
     return;
+  }
+
+  // Encryption (server/vault*.js): unlock/lock, encrypted tabs.
+  if (req.url.startsWith("/api/vault/")) {
+    if (vault.handle(req, res)) return;
+    if (vaultTabs.handle(req, res)) return;
+    if (stickies.vaultHandle(req, res)) return;   // encrypted sticky notes ("v…")
   }
 
   if (req.method === "POST" && req.url === "/api/chat") {
@@ -656,10 +673,16 @@ const server = http.createServer((req, res) => {
 
 // WebSocket upgrades: the page's ComfyUI progress/preview socket (/api/comfy-ws) is relayed
 // to ComfyUI from here; every other upgrade is refused.
-server.on("upgrade", comfyRelay.handleUpgrade);
+server.on("upgrade", (req, socket, head) => {
+  // Same Host check as plain requests: a rebinding page is "same-origin" with itself, so
+  // the relay's own Origin==Host test alone would let it through.
+  if (refusalReason(req)) { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return; }
+  comfyRelay.handleUpgrade(req, socket, head);
+});
 
 server.listen(config.PORT, "127.0.0.1", () => {
   console.log(`Local AI companion: http://127.0.0.1:${config.PORT}`);
+  detectTailnetName();   // lets the iPad's `tailscale serve` Host through the request guard
   console.log(`Ollama endpoint: ${config.ollamaUrl}`);
   // Learn the locally-installed model names now, so a message that arrives before the
   // first /api/models poll still routes to Ollama rather than by name-prefix guess.

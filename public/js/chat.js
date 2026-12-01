@@ -12,7 +12,8 @@ import { renderRelationGraph } from './relation-graph.js';
 import { setAvatarState, showExpression, detectExpression, isCloudModel, isOffPremisesModel, resetAvatarIdle } from './avatar.js';
 import { speakMessage, stopSpeech } from './speech.js';
 import { saveChat, saveTabs } from './settings.js';
-import { getActiveTab, getTab, createTab, switchTab, renderTabs, renderAttachments } from './tabs.js';
+import { getActiveTab, getTab, createTab, switchTab, renderTabs, renderAttachments, isSealedTab } from './tabs.js';
+import { renderSealedChat } from './vault.js';
 import { parseNoteCommand, parseImagineCommands, videoThumbnail, extractKeyFrames, comfyModelSupportsRefMask } from './image-gen.js';
 import { openMaskModal } from './mask-paint.js';
 import { galleryRefsFor, deleteGalleryFiles, galleryRateWidget, galleryEntryCached, openGalleryAt } from './gallery.js';
@@ -854,6 +855,8 @@ async function forkConversation(index) {
   const forkedMessages = tab.messages.slice(0, index + 1).map((m) => ({ ...m }));
   const newTab = createTab(`${tab.title} ${t("msg_fork")}`, forkedMessages, tab.personality);
   newTab.persona = tab.persona;
+  // A fork of an encrypted chat is encrypted too (js/vault.js saves it sealed).
+  if (tab.vault) { newTab.vault = true; newTab._vaultLoaded = true; newTab._vaultRev = 0; newTab._vaultSaved = ""; }
   if (tab.tags && tab.tags.length > 0) {
     newTab.tags = tab.tags.map(t => ({ ...t }));
   }
@@ -6012,6 +6015,12 @@ export function renderChat() {
   // Free the previous render's video blob URLs + observer before tearing down the DOM.
   resetVideoLazyLoading();
   dom.messagesEl.innerHTML = "";
+  // An encrypted chat whose content is not here (vault locked): a lock screen, nothing else.
+  if (isSealedTab(getActiveTab())) {
+    renderSealedChat(dom.messagesEl);
+    syncStickyDock();
+    return;
+  }
   const chat = getActiveTab().messages;
   if (chat.length === 0) {
     const rawName = (dom.userName.value || "").split(/[,，、\s]+/).filter(Boolean)[0] || "";

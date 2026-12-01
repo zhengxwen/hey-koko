@@ -42,11 +42,29 @@ export function connectServerQueue() {
   };
   _es.onerror = () => { /* EventSource auto-reconnects (server sends retry:) */ };
 }
+// An encrypted chat's job reaches this page in full only while it holds an unlocked vault
+// session — and the server reads that session when the stream OPENS. After an unlock,
+// reopen it: the replay then delivers whatever finished while this page was locked.
+window.addEventListener('hk-vault-unlocked', () => {
+  if (!_es) return;
+  try { _es.close(); } catch { /* closed */ }
+  _es = null;
+  connectServerQueue();
+});
 
 // Record a job's latest state + settle any awaiter on a terminal status.
 function ingest(job) {
   if (!job || !job.id) return;
   if (job.kind === 'cli') { _onCliJob(job); return; }
+  // A sealed job seen without the unlock: progress only. Its result comes on the replay
+  // after the unlock (above) — settling now would hand the generator an empty result.
+  if (job.sealed && !('payload' in job)) {
+    const prev = lastJobs.get(job.id);
+    lastJobs.set(job.id, prev ? { ...prev, status: job.status, progress: job.progress } : job);
+    if (job.status === 'running') _onProgress(job);
+    else if (job.status === 'error' || job.status === 'interrupted') settle(job.id, null, new Error(job.error || 'job failed'));
+    return;
+  }
   lastJobs.set(job.id, job);
   if (job.status === 'running') _onProgress(job);   // mid-run progress/label → drawer (no settle)
   else if (job.status === 'done') settle(job.id, job.result, null);

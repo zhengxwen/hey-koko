@@ -11,6 +11,7 @@
 // and scripts/migrate-archives.js for archives already on disk.
 
 import { state, openPanelOverlay, closePanelOverlay, isPanelOverlayOpen } from './state.js';
+import { anySealedTab } from './vault.js';   // encryption.md: 🧹 waits for the unlock
 import { t } from './i18n.js';
 import { galleryIdOf, galleryThumbUrl } from './utils.js';
 import { switchTab } from './tabs.js';
@@ -196,6 +197,14 @@ function tileFor(entry) {
     btn.prepend(ph);
   };
   btn.appendChild(img);
+  // An encrypted chat's item (shown only while unlocked): a 🔐 in the top-left corner.
+  if (entry.sealed) {
+    const lock = document.createElement("span");
+    lock.className = "gallerySealedBadge";
+    lock.textContent = "🔐";
+    lock.title = t("gal_sealedTip");
+    btn.appendChild(lock);
+  }
   if (entry.kind !== "image") {
     const badge = document.createElement("span");
     badge.className = "galleryBadge";
@@ -1503,7 +1512,8 @@ function renderDetail() {
   hideBtn.classList.add("galleryHideBtn");
   hideBtn.classList.toggle("isHidden", !!e.hidden);
 
-  act(t("gal_reveal"), async () => {
+  // A sealed file in Finder is ciphertext — no "show in folder" for it.
+  if (!e.sealed) act(t("gal_reveal"), async () => {
     await fetch("/api/gallery/reveal", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: e.path }) });
   });
@@ -1667,6 +1677,9 @@ async function deleteItem(entry) {
 // files on one click, chosen by a graph the user cannot see, was too much to ask on trust.
 async function tidy() {
   setFilterMenuOpen(false);
+  // A locked encrypted chat's references are unknown here, so "nothing points at it"
+  // cannot be told apart from "a sealed chat does". Don't guess.
+  if (anySealedTab()) { flashStats(t("vault_cleanupBlocked"), 6000); return; }
   await loadArchiveRefs();
   // hidden=include: a hidden file is still on disk taking space, and "nothing points at
   // it" is exactly the verdict that makes it worth deleting rather than just tucking away.
@@ -1889,7 +1902,9 @@ async function refresh() {
       n: stats.count, size: fmtSize(stats.bytes),
       images: stats.images, videos: stats.videos,
       thumbs: fmtSize(stats.thumbBytes),
-    }) + (filterIsOn(f) ? ` · ${t("gal_shown", { n: items.length })}` : "");
+    }) + (filterIsOn(f) ? ` · ${t("gal_shown", { n: items.length })}` : "")
+      // Encrypted chats' items, counted but not listed while locked.
+      + (list.sealedLocked ? ` · ${t("gal_sealedLocked", { n: list.sealedLocked })}` : "");
   }
 
   if (selected && !items.some((e) => e.path === selected.path)) { selected = null; }
@@ -1935,6 +1950,15 @@ export async function openGallery() {
   openPanelOverlay("galleryOverlay");
   await loadArchiveRefs();
   await refresh();
+}
+
+// Lock: sealed items leave the grid and the strip; unlock: they come back.
+for (const ev of ["hk-vault-locked", "hk-vault-unlocked"]) {
+  window.addEventListener(ev, () => {
+    if (ev === "hk-vault-locked" && selected?.sealed) selected = null;
+    if (isPanelOverlayOpen("galleryOverlay")) refresh().catch(() => {});
+    refreshStrip().catch(() => {});
+  });
 }
 
 export function closeGallery() {

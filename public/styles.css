@@ -10048,3 +10048,75 @@ body.isResizingComposer {
 /* "▶ from «note» v13" on the receipt bubble of a render started from a note. */
 .stickyFromTag { display: inline-block; font-size: 11px; color: var(--muted); padding: 0 4px; }
 
+
+/* ===== Encryption (js/vault.js) ===== */
+/* 🔐 opens a second column beside + (same chrome as ☰): a third button stacked under
+   + and ☰ would be taller than the tab bar. + and ☰ keep their places. */
+.tabBarTools { display: grid; grid-template-rows: auto auto; grid-auto-flow: column; }
+.vaultDlgBtns > button:disabled { opacity: 0.45; cursor: default; }
+.vaultBtn.isUnlocked { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
+.vaultBtnIcon { font-size: 16px; line-height: 1; }
+.tabVaultMark { margin-right: 3px; font-size: 0.85em; }
+.chatTab.isSealed .tabTitle { color: var(--muted); font-style: italic; }
+
+/* The chat area of a locked encrypted tab. */
+.vaultSealed {
+  margin: 12vh auto 0; max-width: 420px; padding: 28px 24px;
+  display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center;
+  border: 1px dashed var(--line); border-radius: 14px; background: var(--panel);
+}
+.vaultSealedIcon { font-size: 40px; line-height: 1; }
+.vaultSealedHead { font-weight: 700; font-size: 16px; }
+.vaultSealedBody { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+.vaultSealedBtn { margin-top: 6px; min-width: 140px; }
+
+/* Dialogs: the zotero modal chrome, sized to its content. */
+.vaultDlg { width: min(460px, 94vw); height: auto; max-height: 90vh; }
+.vaultDlgBody { padding: 14px 18px 16px; overflow-y: auto; }
+.vaultDlgFoot:empty { display: none; }
+.vaultDlgForm { display: flex; flex-direction: column; gap: 10px; }
+.vaultDlgText { margin: 0; font-size: 13.5px; line-height: 1.55; }
+.vaultDlgWarn {
+  margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; line-height: 1.5;
+  background: color-mix(in srgb, var(--warn, #d98324) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn, #d98324) 40%, transparent);
+}
+.vaultDlgField > span { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+.vaultDlgHint { margin: -4px 0 0; font-size: 12px; color: var(--muted); }
+.vaultDlgErr { margin: 0; min-height: 1.2em; font-size: 12.5px; color: var(--danger, #c0392b); }
+.vaultDlgBtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.vaultDlgBtns > button { min-width: 96px; }
+.vaultDlgLink {
+  align-self: flex-start; background: none; border: none; padding: 0; min-height: 0;
+  color: var(--accent); font-weight: 500; font-size: 12.5px; cursor: pointer; text-decoration: underline;
+}
+.vaultDlgMini { min-height: 0; padding: 4px 12px; font-size: 12.5px; }
+.vaultRecovery {
+  display: flex; align-items: center; gap: 10px; margin: 12px 0;
+  padding: 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line);
+}
+.vaultRecoveryCode {
+  flex: 1; font-size: 15px; letter-spacing: 0.04em; line-height: 1.6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all;
+}
+.vaultDlgCheck { margin: 6px 0 12px; font-size: 13px; }
+
+/* 🔐 menu (the tag menu's floating chrome). */
+.vaultMenu { min-width: 220px; max-width: 280px; display: flex; flex-direction: column; gap: 2px; }
+.vaultMenuItem {
+  display: block; width: 100%; min-height: 0; padding: 7px 8px; border: none; border-radius: 6px;
+  background: none; color: var(--ink); font-weight: 500; font-size: 13px; text-align: left; cursor: pointer;
+}
+.vaultMenuItem:hover { background: var(--surface-hover); }
+.vaultMenuSep { height: 1px; background: var(--line); margin: 4px 0; }
+.vaultMenuIdle {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px; font-weight: 500; font-size: 13px;
+}
+.vaultMenuIdle select { width: auto; padding: 3px 6px; font-size: 12.5px; }
+/* An encrypted chat's item in the gallery grid (only listed while unlocked). */
+.gallerySealedBadge {
+  position: absolute; top: 4px; left: 4px; z-index: 1;
+  font-size: 12px; line-height: 1; padding: 3px 4px; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55); pointer-events: none;
+}

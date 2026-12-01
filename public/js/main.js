@@ -12,7 +12,8 @@ import { initAvatar, updateCloudBadge, relocalizeAvatarPicker } from './avatar.j
 import { pauseOrStopSpeech, populateVoiceList } from './speech.js';
 import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
 import { parseDocCommand, handleDocCommand, setOfficeDocDeps, isOfficeFile } from './office-doc.js';
-import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState } from './tabs.js';
+import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState, isSealedTab } from './tabs.js';
+import { initVault, setVaultDeps, openUnlockDialog, relocalizeVault } from './vault.js';   // encryption.md: encrypted chats
 import { initOllama, loadModels, loadImageModels, loadComfyModels, refreshBgWorkers, loadEmbedModels, updateImageGenOptions, updateComfyMultiHint, openModelBrowser, openComfyModelPicker, syncComfyModelPickLabel, relocalizeComfyModels, relocalizeBrowseOption, BROWSE_MODELS_VALUE } from './ollama.js';
 import { setDeps as imageGenSetDeps, videoThumbnail, videoNaturalSize, comfyModelSupportsRefMask } from './image-gen.js';
 import { setDeps as voiceGenSetDeps } from './voice-gen.js';
@@ -213,6 +214,8 @@ dom.uiLanguageSelect.addEventListener("change", () => {
   relocalizeAvatarPicker(); // avatar tooltips are localized (avatar_*)
   relocalizeStickyDock(); // dock labels are built in JS
   refreshToolsConfigBtn(); // label carries a count, so it's not in the static i18n bindings
+  relocalizeVault(); // 🔐 button tooltip
+  renderTabs(); // an encrypted tab's placeholder title is localized
   renderChat();
   saveCurrentSettings();
 });
@@ -1446,6 +1449,9 @@ function exportPdf(tab, notes = []) {
     if (!fmt) return;
     exportMenu.hidden = true;
     const tab = getActiveTab();
+    if (isSealedTab(tab)) { openUnlockDialog(); return; }
+    // An export is a plain file wherever it ends up — say so before writing one.
+    if (tab.vault && !confirm(t("vault_exportConfirm"))) return;
     Promise.all([materializeTab(tab), fmt === "json" ? [] : stickyNotesForExport(tab).catch(() => [])]).then(([full, notes]) => {
       if (fmt === "md") exportMarkdown(full, notes);
       else if (fmt === "pdf") exportPdf(full, notes);
@@ -1665,6 +1671,10 @@ function getStagedImages() {
 // multi-image model takes priority (it works even with no images staged),
 // then any staged image (single-edit hint), else the default placeholder.
 export function applyInputPlaceholder() {
+  // A pinned or sealed (encrypted, locked) chat keeps its own "can't type here" text —
+  // updateLockedState owns the composer then.
+  const cur = getActiveTab();
+  if (cur && (cur.locked || isSealedTab(cur))) { updateLockedState(); return; }
   const v = dom.comfyModelSelect?.value;
   const isMulti = !!(v && state.comfyMultiImageModels && state.comfyMultiImageModels.has(v));
   const isMesh = !!(v && state.comfyMeshModels && state.comfyMeshModels.has(v));
@@ -3074,6 +3084,12 @@ initHighlightUI();
 // Sticky notes: the dock right of the chat + the 🗒️ composer toggle (js/sticky-dock.js).
 setStickyDockDeps({ renderChat, saveChat, retryReply: retryReplyAt });
 initStickyDock();
+
+// Encrypted chats: the 🔐 button, and — when this browser still holds an unlocked
+// session — the sealed tabs' content. Not awaited: a slow status call must not hold up
+// the first paint (sealed tabs render as a lock screen until it answers).
+setVaultDeps({ renderChat });
+initVault().catch((e) => console.warn("[vault] init failed:", e));
 
 // Initial render
 saveTabs();

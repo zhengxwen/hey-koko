@@ -14,7 +14,8 @@ import { state, dom } from './state.js';
 import { genId, formatTimestamp } from './utils.js';
 import { dbSaveJobs, dbLoadJobs, dbSaveWorkers, dbLoadWorkers } from './db.js';
 import { saveChat } from './settings.js';
-import { getTab, switchTab } from './tabs.js';
+import { getTab, switchTab, isSealedTab } from './tabs.js';
+import { holdPlacement } from './vault.js';   // encryption.md: results for a sealed chat wait for the unlock
 import { t, getPrompt } from './i18n.js';
 import { generateImage } from './image-gen.js';
 import { generateSpeech } from './voice-gen.js';
@@ -86,8 +87,17 @@ const laneSubmitChain = new Map();
 // Strip runtime-only fields before persisting (controllers live in the Map; the
 // preview is a transient blob: URL that's meaningless after a reload).
 function persist() {
-  const clean = state.bgJobs.map(({ preview, seg, _fired, _inflight, _runLabel, _submitWait, _submitRelease, _failReason, thinkingMd, thinkingFrames, liveImages, ...j }) => j);
+  const clean = state.bgJobs.map(({ preview, seg, _fired, _inflight, _runLabel, _submitWait, _submitRelease, _failReason, thinkingMd, thinkingFrames, liveImages, ...j }) => j)
+    .map(vaultSafe);
   dbSaveJobs(clean).catch((e) => console.warn('[bg-jobs] persist failed:', e));
+}
+// A job of an encrypted chat reaches IndexedDB only as a husk: its prompt, payload and
+// labels would otherwise sit there in plain text. The price: it cannot be re-fired after
+// a page reload (restoreBgJobsOnLoad drops it); a render the server already has keeps
+// running there and still files its result in the gallery.
+function vaultSafe(j) {
+  if (!getTab(j.tabId)?.vault && !j.vaultStripped) return j;
+  return { id: j.id, tabId: j.tabId, msgId: j.msgId, kind: j.kind, status: j.status, createdAt: j.createdAt, seq: j.seq, vaultStripped: true };
 }
 // Renders submitted by scripts/imagine.js. Deliberately NOT state.bgJobs: that list assumes
 // a local payload and a placeholder bubble, and re-fires what it finds after a reload. These
@@ -778,6 +788,8 @@ function makeBgSink(job, controller) {
       // that note — so check the job itself, the way releaseEnhancingJob does.
       if (!state.bgJobs.includes(job)) return;
       const found = findMsg(job.msgId);
+      // The chat is encrypted and locked right now: the bubble waits in memory for the unlock.
+      if (!found && holdPlacement(job.tabId, job.msgId, { ...msg, id: job.msgId })) return;
       if (!found) return; // deleted mid-run — drop the result
       msg.id = job.msgId;
       // Generation bubbles (image/video/audio): record the SERVER-authoritative generation
@@ -1404,6 +1416,8 @@ function jobContext(job) {
     parts.push('📚 ' + t('bg_srcLibrary'));
   } else {
     const tab = getTab(job.tabId);
+    // A locked encrypted chat: say whose job it is, not what it is about.
+    if (isSealedTab(tab)) return { text: t('vault_jobHidden'), tip: t('vault_jobHidden') };
     if (tab && tab.title) parts.push('💬 ' + clipCtx(tab.title, 24));
   }
   const detail = jobDetail(job);
@@ -1475,7 +1489,8 @@ function jobRowHtml(job, ctx) {
   const ctxText = ctx.text ? `<span class="bgJobCtxText" title="${escapeText(ctx.tip)}">${escapeText(ctx.text)}</span>` : '<span class="bgJobCtxText"></span>';
   const timeEl = sub.short ? `<span class="bgJobTime" title="${escapeText(t('bg_submittedAt', { time: sub.full }))}">${escapeText(sub.short)}</span>` : '';
   const ctxLine = `<div class="bgJobCtx">${ctxText}${timeEl}</div>`;
-  const label = `<span class="bgJobLabel">${escapeText(job.label || job.kind)}</span>`;
+  const sealed = isSealedTab(getTab(job.tabId));
+  const label = `<span class="bgJobLabel">${escapeText(sealed ? job.kind : (job.label || job.kind))}</span>`;
   // Failed/interrupted: append WHY (job.error) after the status, with the full text on
   // hover (it truncates with an ellipsis if long).
   const errReason = (job.status === 'error' || job.status === 'interrupted') && job.error ? job.error : '';
@@ -1495,7 +1510,7 @@ function jobRowHtml(job, ctx) {
   // Live ComfyUI preview frame while the job renders (same stream the foreground
   // bubble uses). job.preview is a blob: URL maintained by the background sink.
   let preview = '';
-  if (job.status === 'running' && job.preview) {
+  if (job.status === 'running' && job.preview && !sealed) {
     preview = `<img class="bgJobPreview" src="${job.preview}" alt="preview">`;
   }
   return `${ctxLine}<div class="bgJobTop">${icon}${label}</div>${status}${bar}${preview}`;
@@ -1641,6 +1656,7 @@ function escapeText(s) {
 export async function restoreBgJobsOnLoad() {
   let jobs = [];
   try { jobs = await dbLoadJobs(); } catch { jobs = []; }
+  jobs = jobs.filter((j) => !j.vaultStripped);   // nothing left to re-run (see vaultSafe)
   for (const j of jobs) {
     // Option B: a server-side gen job (has serverJobId) kept running on the server while
     // the page was gone → requeue so it re-runs + RECONNECTS by serverJobId (the SSE

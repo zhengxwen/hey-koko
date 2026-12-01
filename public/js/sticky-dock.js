@@ -155,7 +155,7 @@ function renderChips(tab, ids) {
       chip.appendChild(el("span", "stickyMutedTag", "🙈"));
     }
     // A chat's own note is the default and carries no mark; one saved to disk does.
-    if (!S.isLocalSticky(id)) {
+    if (!S.isOwnSticky(id)) {
       chip.classList.add("isShared");
       chip.title = `${chip.title} — ${t("sticky_sharedChip")}`;
       chip.appendChild(el("span", "stickySharedTag", "💾"));
@@ -357,7 +357,9 @@ function popover(anchor, items) {
 function openMoreMenu(id, anchor) {
   const tab = getActiveTab();
   const n = S.getSticky(id);
-  const own = S.isLocalSticky(id);
+  const own = S.isOwnSticky(id);
+  // An encrypted chat's note stays sealed: no "save to disk" (that file would be plain).
+  const sealedNote = S.isVaultSticky(id);
   popover(anchor, [
     { label: t("sticky_rename"), run: () => { const chip = els.chips.querySelector(".stickyChip.isActive"); if (chip) startRename(id, chip); } },
     // This chat's own note: a copy beside it. (A shared note's "own copy" is the
@@ -368,7 +370,7 @@ function openMoreMenu(id, anchor) {
       const copy = await S.createSticky({ title: `${titleOf(cur)} ${t("sticky_copySuffix")}`.trim(), content: cur.content || "", actor: "user", tabId: tab?.id || "" });
       S.attachSticky(tab, copy.id);
     } },
-    own && !n?.deleted && { label: t("sticky_share"), run: async () => {
+    own && !sealedNote && !n?.deleted && { label: t("sticky_share"), run: async () => {
       try { await S.shareSticky(tab, id); } catch (e) { alert(t("sticky_convertFailed", { error: e.message })); }
       render(true);
     } },
@@ -436,11 +438,11 @@ async function toggleAddMenu(force) {
         closeMenus();
         if (n.deleted) await S.patchSticky(n.id, { deleted: false });
         await S.fetchStickies([n.id]);
-        S.attachSticky(getActiveTab(), n.id);
+        await S.attachStickyToTab(getActiveTab(), n.id);
         setOpen(true);
         render(true);
       });
-      row.appendChild(el("span", "stickyPickTitle", `${S.isLocalSticky(n.id) ? "" : "💾 "}${titleOf(n)}`));
+      row.appendChild(el("span", "stickyPickTitle", `${S.isOwnSticky(n.id) ? "" : "💾 "}${titleOf(n)}`));
       row.appendChild(el("span", "stickyPickMeta", `${n.deleted ? `${t("sticky_deletedTag")} · ` : ""}v${n.rev} · ${ago(n.updatedAt)}`));
       list.appendChild(row);
     }
