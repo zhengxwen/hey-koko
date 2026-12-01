@@ -10120,3 +10120,7 @@ body.isResizingComposer {
   font-size: 12px; line-height: 1; padding: 3px 4px; border-radius: 6px;
   background: rgba(0, 0, 0, 0.55); pointer-events: none;
 }
+.vaultMenuWarn {
+  margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; font-size: 12px; line-height: 1.45;
+  background: color-mix(in srgb, var(--warn, #d98324) 12%, transparent);
+}

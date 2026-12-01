@@ -58,6 +58,8 @@ async function call(method, url, body) {
 
 async function refreshStatus() {
   const r = await call("GET", "/api/vault/status").catch(() => null);
+  vaultState.serverOld = !!(r && serverTooOld(r));
+  if (vaultState.serverOld) refreshButton();
   if (!r || !r.ok) return vaultState;
   vaultState.known = true;
   vaultState.configured = !!r.data.configured;
@@ -371,6 +373,10 @@ function modal(overlay, { onSubmit, firstInput }) {
   });
 }
 
+// 404/405 from a /api/vault route = the page is newer than the server still running (it
+// serves page files from disk, but routes only exist after a restart). Say that.
+const serverTooOld = (r) => r.status === 404 || r.status === 405;
+const failText = (r) => (serverTooOld(r) ? t("vault_errServerOld") : t("vault_errGeneric", { msg: r.data.error || r.status }));
 const errBox = (overlay, msg) => { const el = overlay.querySelector(".vaultDlgErr"); if (el) el.textContent = msg || ""; };
 const passField = (name, label, auto) => `
   <label class="vaultDlgField"><span>${escapeHtml(label)}</span>
@@ -399,7 +405,7 @@ export function openSetupDialog() {
       if (p1.normalize("NFC").length < MIN_PASSPHRASE) { errBox(ov, t("vault_errShort", { n: MIN_PASSPHRASE })); return undefined; }
       if (p1 !== p2) { errBox(ov, t("vault_errMismatch")); return undefined; }
       const r = await call("POST", "/api/vault/setup", { passphrase: p1 });
-      if (!r.ok) { errBox(ov, t("vault_errGeneric", { msg: r.data.error || r.status })); return undefined; }
+      if (!r.ok) { errBox(ov, failText(r)); return undefined; }
       ov.querySelectorAll("input").forEach((i) => { i.value = ""; });
       vaultState.known = true; vaultState.configured = true;
       await showRecoveryCode(ov, r.data.recoveryCode, t("vault_recoveryTitle"));
@@ -466,7 +472,7 @@ export function openUnlockDialog() {
       const r = await call("POST", "/api/vault/unlock", useRecovery ? { recoveryCode: secret } : { passphrase: secret });
       if (r.status === 429) { errBox(ov, t("vault_errRetry", { s: Math.ceil((r.data.retryAfterMs || 0) / 1000) })); return undefined; }
       if (r.status === 401) { input.value = ""; errBox(ov, t(useRecovery ? "vault_errWrongRecovery" : "vault_errWrong")); return undefined; }
-      if (!r.ok) { errBox(ov, t("vault_errGeneric", { msg: r.data.error || r.status })); return undefined; }
+      if (!r.ok) { errBox(ov, failText(r)); return undefined; }
       input.value = "";
       await afterUnlock();
       return true;
@@ -500,7 +506,7 @@ function openPassphraseDialog() {
       const r = await call("POST", "/api/vault/passphrase", { current: cur, next: p1 });
       if (r.status === 401) { errBox(ov, t("vault_errWrong")); return undefined; }
       if (r.status === 423) { errBox(ov, t("vault_needUnlock")); return undefined; }
-      if (!r.ok) { errBox(ov, t("vault_errGeneric", { msg: r.data.error || r.status })); return undefined; }
+      if (!r.ok) { errBox(ov, failText(r)); return undefined; }
       ov.querySelector(".vaultDlgBody").innerHTML = `<p class="vaultDlgText">${escapeHtml(t("vault_changed"))}</p>
         <div class="vaultDlgBtns"><button type="button" data-cancel>${escapeHtml(t("vault_done"))}</button></div>`;
       ov.querySelector("[data-cancel]").addEventListener("click", () => ov.querySelector(".vaultDlgClose").click());
@@ -527,7 +533,7 @@ function openRecoveryDialog() {
       const r = await call("POST", "/api/vault/recovery", { current: ov.querySelector("input[name=cur]").value });
       if (r.status === 401) { errBox(ov, t("vault_errWrong")); return undefined; }
       if (r.status === 423) { errBox(ov, t("vault_needUnlock")); return undefined; }
-      if (!r.ok) { errBox(ov, t("vault_errGeneric", { msg: r.data.error || r.status })); return undefined; }
+      if (!r.ok) { errBox(ov, failText(r)); return undefined; }
       await showRecoveryCode(ov, r.data.recoveryCode, t("vault_recoveryNewTitle"));
       return true;
     },
@@ -626,7 +632,8 @@ export function renderSealedChat(container) {
 let btn = null;
 function refreshButton() {
   if (!btn) return;
-  const tip = !vaultState.configured ? t("vault_btnSetup") : vaultState.unlocked ? t("vault_btnUnlocked") : t("vault_btnLocked");
+  const tip = vaultState.serverOld ? t("vault_errServerOld")
+    : !vaultState.configured ? t("vault_btnSetup") : vaultState.unlocked ? t("vault_btnUnlocked") : t("vault_btnLocked");
   btn.title = tip;
   btn.setAttribute("aria-label", tip);
   btn.querySelector(".vaultBtnIcon").textContent = vaultState.unlocked ? "🔓" : "🔐";
@@ -645,6 +652,7 @@ function openMenu() {
   menu.style.top = `${r.bottom + 4}px`;
   const item = (act, label, extra = "") => `<button type="button" class="vaultMenuItem" data-act="${act}" ${extra}>${escapeHtml(label)}</button>`;
   const parts = [`<div class="tagMenuHeader">${escapeHtml(t("vault_menuTitle"))}</div>`];
+  if (vaultState.serverOld) parts.push(`<div class="vaultMenuWarn">${escapeHtml(t("vault_errServerOld"))}</div>`);
   parts.push(item("new", "🔐 " + t("vault_menuNew")));
   if (active && !active.vault) parts.push(item("encrypt", t("vault_menuEncrypt")));
   if (active && active.vault) parts.push(item("decrypt", t("vault_menuDecrypt")));
