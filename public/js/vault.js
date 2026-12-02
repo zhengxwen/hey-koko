@@ -614,6 +614,80 @@ export function holdPlacement(tabId, msgId, msg) {
 /** True while any encrypted tab's content is unknown here (it could reference anything). */
 export const anySealedTab = () => state.tabs.some(isSealedTab);
 
+/** Is this gallery URL an encrypted item? (The path says so; nothing else is needed.) */
+export const isSealedMediaUrl = (url) => /\/api\/gallery\/(?:file|thumb)\/sealed\//.test(String(url || ""));
+
+// Encrypted media shown somewhere the vault does not cover — a plain chat it was used in
+// before it was encrypted, an archive preview. Locking has to take it off the screen
+// too, and a re-render alone does not: the browser may paint the same URL again from
+// its in-memory image cache without asking the server. So while locked, every <img> /
+// <video> pointing at a sealed item loses its source (kept aside in data-sealed-src) and
+// says what it is; an observer does the same to anything rendered later. The next
+// unlock puts the sources back. A request that does go out while locked gets a 423,
+// which the error listener turns into the same placeholder.
+const SEALED_ATTRS = ["src", "poster"];
+let lockObserver = null;
+
+function hideSealedMedia(node) {
+  if (!(node instanceof HTMLImageElement || node instanceof HTMLVideoElement)) return;
+  let hit = false;
+  for (const a of SEALED_ATTRS) {
+    const v = node.getAttribute(a);
+    if (!isSealedMediaUrl(v)) continue;
+    node.dataset[a === "src" ? "sealedSrc" : "sealedPoster"] = v;
+    node.removeAttribute(a);
+    hit = true;
+  }
+  if (!hit) return;
+  if (node instanceof HTMLVideoElement) { try { node.pause(); node.load(); } catch { /* detached */ } }
+  node.classList.add("hkSealedMedia");
+  node.title = t("vault_mediaLocked");
+  if (node instanceof HTMLImageElement) node.alt = node.title;
+}
+
+function sweep(root) {
+  if (root.nodeType !== 1) return;
+  hideSealedMedia(root);
+  for (const n of root.querySelectorAll("img, video")) hideSealedMedia(n);
+}
+
+function hideWhileLocked() {
+  sweep(document.body);
+  if (lockObserver) return;
+  lockObserver = new MutationObserver((records) => {
+    for (const r of records) {
+      if (r.type === "attributes") hideSealedMedia(r.target);
+      else for (const n of r.addedNodes) sweep(n);
+    }
+  });
+  lockObserver.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: SEALED_ATTRS });
+}
+
+function showAfterUnlock() {
+  lockObserver?.disconnect();
+  lockObserver = null;
+  for (const node of document.querySelectorAll(".hkSealedMedia")) {
+    node.classList.remove("hkSealedMedia");
+    node.removeAttribute("title");
+    if (node.dataset.sealedPoster) { node.setAttribute("poster", node.dataset.sealedPoster); delete node.dataset.sealedPoster; }
+    // Setting src again, even unchanged, loads it again (the 423 case).
+    const src = node.dataset.sealedSrc || node.getAttribute("src");
+    delete node.dataset.sealedSrc;
+    if (src) node.setAttribute("src", src);
+  }
+}
+
+function markLockedMedia() {
+  document.addEventListener("error", (ev) => {
+    const node = ev.target;
+    if (!(node instanceof HTMLImageElement) || vaultState.unlocked || !isSealedMediaUrl(node.getAttribute("src"))) return;
+    node.classList.add("hkSealedMedia");
+    node.alt = node.title = t("vault_mediaLocked");
+  }, true);
+  window.addEventListener("hk-vault-locked", hideWhileLocked);
+  window.addEventListener("hk-vault-unlocked", showAfterUnlock);
+}
+
 // The chat area of a sealed tab.
 export function renderSealedChat(container) {
   const wrap = document.createElement("div");
@@ -697,6 +771,7 @@ export function relocalizeVault() { refreshButton(); }
 
 export async function initVault() {
   setVaultSaveHook(scheduleSave);
+  markLockedMedia();
   const tools = document.querySelector(".tabBarTools");
   if (tools && !document.querySelector("#vaultBtn")) {
     btn = document.createElement("button");
@@ -719,6 +794,8 @@ export async function initVault() {
   });
   refreshButton();
   await refreshStatus();
+  // Opened while locked: hide encrypted media before the first render asks for it.
+  if (vaultState.configured && !vaultState.unlocked) hideWhileLocked();
 }
 
 export const _test = { unsaved, heldPlacements, loadVaultTabs, onLocked, putTab, refreshStatus };

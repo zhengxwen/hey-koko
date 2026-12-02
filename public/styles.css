@@ -10124,3 +10124,47 @@ body.isResizingComposer {
   margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; font-size: 12px; line-height: 1.45;
   background: color-mix(in srgb, var(--warn, #d98324) 12%, transparent);
 }
+
+/* Gallery drop zone split in two once encryption is set up (gallery.js wireDropZone):
+   the left pill files plainly, the right one (🔐) encrypted. The pill under the pointer
+   is lit; the other is dimmed. ::after is the existing pill, moved to the left quarter. */
+#galleryOverlay.isDropTarget.hasSealZone::after,
+.galleryStrip.isDropTarget.hasSealZone::after,
+#galleryOverlay.isDropTarget.hasSealZone::before,
+.galleryStrip.isDropTarget.hasSealZone::before {
+  position: absolute;
+  bottom: 12px;
+  margin: 0;
+  width: max-content;
+  max-width: 44%;
+  padding: 6px 14px;
+  border-radius: 14px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 3;
+  transform: translateX(-50%);
+  transition: opacity 0.12s, outline-color 0.12s;
+}
+#galleryOverlay.isDropTarget.hasSealZone::after,
+.galleryStrip.isDropTarget.hasSealZone::after { left: 25%; right: auto; }
+#galleryOverlay.isDropTarget.hasSealZone::before,
+.galleryStrip.isDropTarget.hasSealZone::before {
+  content: attr(data-drophint-sealed);
+  left: 75%;
+  background: color-mix(in srgb, var(--accent, #6aa9ff) 55%, #2b2340);
+}
+.isDropTarget.hasSealZone.isDropSealed::after,
+.isDropTarget.hasSealZone:not(.isDropSealed)::before { opacity: 0.45; }
+.isDropTarget.hasSealZone:not(.isDropSealed)::after,
+.isDropTarget.hasSealZone.isDropSealed::before { outline: 2px solid #fff; outline-offset: 1px; }
+
+/* Encrypted media in a plain chat while the vault is locked (vault.js hideSealedMedia). */
+img.hkSealedMedia,
+video.hkSealedMedia {
+  min-width: 120px; min-height: 60px;
+  background: color-mix(in srgb, var(--accent, #6aa9ff) 10%, var(--surface));
+  border: 1px dashed var(--line); border-radius: 8px;
+  color: var(--muted); font-size: 12.5px;
+}

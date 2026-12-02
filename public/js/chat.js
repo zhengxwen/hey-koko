@@ -5656,6 +5656,8 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         try {
           const r = await fetch(mediaSrc(vData, vmime), { headers: { Range: "bytes=0-0" } });
           if (r.status === 404) note.textContent = t("msg_videoGone");
+          // An encrypted clip in a chat the vault does not cover, while locked.
+          else if (r.status === 423) note.textContent = t("vault_mediaLocked");
         } catch { /* offline or blocked — leave the codec note, it is the likelier cause */ }
       });
       // No autoplay — the user presses play. Muted by default so audio (LTX) never

@@ -13,7 +13,7 @@ import { pauseOrStopSpeech, populateVoiceList } from './speech.js';
 import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
 import { parseDocCommand, handleDocCommand, setOfficeDocDeps, isOfficeFile } from './office-doc.js';
 import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState, isSealedTab } from './tabs.js';
-import { initVault, setVaultDeps, openUnlockDialog, relocalizeVault } from './vault.js';   // encryption.md: encrypted chats
+import { initVault, setVaultDeps, openUnlockDialog, relocalizeVault, isSealedMediaUrl } from './vault.js';   // encryption.md: encrypted chats
 import { initOllama, loadModels, loadImageModels, loadComfyModels, refreshBgWorkers, loadEmbedModels, updateImageGenOptions, updateComfyMultiHint, openModelBrowser, openComfyModelPicker, syncComfyModelPickLabel, relocalizeComfyModels, relocalizeBrowseOption, BROWSE_MODELS_VALUE } from './ollama.js';
 import { setDeps as imageGenSetDeps, videoThumbnail, videoNaturalSize, comfyModelSupportsRefMask } from './image-gen.js';
 import { setDeps as voiceGenSetDeps } from './voice-gen.js';
@@ -1181,6 +1181,9 @@ function draggedImageUrl(dt) {
 // gallery's own filename when there is one; selectFile() routes by mime, so an image
 // becomes a reference image and a clip becomes a staged source video.
 async function mediaUrlToFile(url, name) {
+  // An encrypted gallery item attached in a chat that is not encrypted gets filed again
+  // as a plain attachment — an unencrypted copy. Only on purpose.
+  if (isSealedMediaUrl(url) && !getActiveTab().vault && !confirm(t("vault_attachPlainConfirm"))) return null;
   const res = await fetch(url);
   const blob = await res.blob();
   const ext = (blob.type.split("/")[1] || "png").split("+")[0].replace("jpeg", "jpg");

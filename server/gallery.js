@@ -62,7 +62,11 @@ let folders = null;          // Map<fid, {fid, name, ts}> — virtual folders (m
 let tombstoneCount = 0;
 // Decrypted views of sealed entries (id → entry). Only while the vault is unlocked.
 const sealedCache = new Map();
-vault.onLock(() => sealedCache.clear());
+// Former plain id → the sealed id it became (sealExisting). Read out of the sealed
+// metadata, so it exists only while unlocked — the old name says when, with which model
+// and from which file, and leaving it in the clear would undo half of the encryption.
+let forwardMap = null;
+vault.onLock(() => { sealedCache.clear(); forwardMap = null; });
 
 // What an entry IS, for anyone allowed to see it: the ledger record itself, or — for a
 // sealed one — its decrypted metadata. null when it cannot be read right now.
@@ -326,28 +330,46 @@ function recordSealed({ kind, mime, buf, meta, source }) {
   const wantDedup = meta.dedup !== undefined ? !!meta.dedup : source === "upload";
   let sealedHash;
   if (wantDedup && vault.isUnlocked()) {
-    const key = vault.derivedKey("gallery-dedup");
-    sealedHash = "h" + crypto.createHmac("sha256", key).update(buf).digest("hex");
-    key.fill(0);
+    sealedHash = sealedHashOf(buf);
     const hit = hashIndex.get(sealedHash);
     if (hit && entries.has(hit) && fs.existsSync(path.join(GALLERY_DIR, hit))) {
       const v = view(entries.get(hit));
-      if (v) return { ...v, deduped: true };
+      if (v) return withPlainTwin({ ...v, deduped: true }, buf, source);
     }
   }
   const when = meta.ts ? new Date(meta.ts) : new Date();
+  const plain = writeSealedItem(buf, {
+    ts: when.getTime(), kind: kind || "image", source, mime,
+    ...describedBy(meta),
+  }, extFor(mime, kind), sealedHash);
+  return withPlainTwin(plain, buf, source);
+}
+
+// A sealed drop whose bytes are ALSO filed in the clear: the caller is told (plainTwin),
+// because encrypting one copy while the other sits next to it in plain text protects
+// nothing. Only uploads carry a content hash, so only an uploaded twin is found.
+function withPlainTwin(entry, buf, source) {
+  if (source !== "upload") return entry;
+  const twin = hashIndex.get(crypto.createHash("sha256").update(buf).digest("hex"));
+  return twin && entries.get(twin) && !entries.get(twin).sealed ? { ...entry, plainTwin: twin } : entry;
+}
+
+// The one place a sealed item is created. `fields` is its full plain metadata (without
+// path/bytes, which are decided here); the name is random, so nothing about the content,
+// the model or the time is in it.
+function writeSealedItem(buf, fields, ext, sealedHash) {
+  const when = new Date(fields.ts || Date.now());
   const rel = `${SEALED_ROOT}/${monthOf(when)}`;
   const dirAbs = path.join(GALLERY_DIR, rel);
   ensureDir(dirAbs);
-  const ext = extFor(mime, kind);
   let name;
   do { name = `${crypto.randomBytes(8).toString("hex")}.${ext}`; } while (fs.existsSync(path.join(dirAbs, name)));
   const id = `${rel}/${name}`;
   vault.writeSealed(path.join(dirAbs, name), buf, mediaCtx(id), { keepPrev: false });
   const plain = {
-    path: id, ts: when.getTime(), kind: kind || "image", source,
-    mime: mime || EXT_MIME[ext] || "application/octet-stream",
-    bytes: buf.length, sealed: true, ...describedBy(meta),
+    ...fields, path: id, ts: when.getTime(), kind: fields.kind || "image",
+    mime: fields.mime || EXT_MIME[ext] || "application/octet-stream",
+    bytes: buf.length, sealed: true,
   };
   for (const k of Object.keys(plain)) if (plain[k] === undefined) delete plain[k];
   const rec = sealRecord(plain);
@@ -356,6 +378,74 @@ function recordSealed({ kind, mime, buf, meta, source }) {
   if (vault.isUnlocked()) sealedCache.set(id, plain);
   append(rec);
   return plain;
+}
+
+// The keyed content hash sealed items dedup on. Needs the vault unlocked.
+function sealedHashOf(buf) {
+  const key = vault.derivedKey("gallery-dedup");
+  try { return "h" + crypto.createHmac("sha256", key).update(buf).digest("hex"); }
+  finally { key.fill(0); }
+}
+
+// Encrypt an item that is already filed in the clear (plan §4.3 "加密已有作品"): seal a
+// copy, carry every field across (prompt, rating, folder, description …) inside the
+// sealed metadata, seal the thumbnails that already exist, then delete the plain file
+// and its thumbnails. Returns the sealed id, or null when the item already was one.
+// Callers then repoint the references (rewriteArchiveRefs here, the browser for its
+// tabs) and compact the ledger, which is what takes the plain metadata off disk.
+//
+// When the same bytes are already sealed (dropped into an encrypted chat earlier), that
+// item is reused rather than doubled. Either way the old id is remembered — inside the
+// sealed metadata — so a reference nobody could repoint (another browser's tabs) still
+// resolves while unlocked.
+function sealExisting(id) {
+  load();
+  const cur = entries.get(id);
+  if (!cur) throw Object.assign(new Error("not in gallery"), { status: 404 });
+  if (cur.sealed) return null;
+  if (!vault.isUnlocked()) throw Object.assign(new Error("vault locked"), { status: 423, locked: true });
+  const abs = absPathOf(id);
+  if (!abs || !fs.existsSync(abs)) throw Object.assign(new Error("file missing"), { status: 404 });
+  const buf = fs.readFileSync(abs);
+  const sealedHash = sealedHashOf(buf);
+  const hit = hashIndex.get(sealedHash);
+  let to;
+  if (hit && entries.get(hit)?.sealed && fs.existsSync(path.join(GALLERY_DIR, hit))) {
+    to = hit;
+    updateEntry(hit, (p) => ({ ...p, formerIds: [...new Set([...(p.formerIds || []), id])] }));
+  } else {
+    const fields = { ...cur, formerIds: [id] };
+    for (const k of ["path", "bytes", "sealed", "sealedHash", "contentHash", "deduped", "enc"]) delete fields[k];
+    const ext = path.extname(abs).slice(1).toLowerCase() || extFor(cur.mime, cur.kind);
+    to = writeSealedItem(buf, fields, ext, sealedHash).path;
+    // Thumbnails that exist are sealed across rather than re-rendered: some of them were
+    // made by a browser (no ffmpeg here, or a 3D model) and cannot be made again on demand.
+    for (const variant of ["", ...Object.keys(THUMB_VARIANTS)]) {
+      const from = thumbPathOf(id, variant);
+      const dest = thumbPathOf(to, variant);
+      if (!from || !dest || !fs.existsSync(from)) continue;
+      try { vault.writeSealed(dest, fs.readFileSync(from), thumbCtx(to, variant), { keepPrev: false }); }
+      catch (e) { console.warn(`[gallery] thumbnail of ${id} not carried over: ${e.message}`); }
+    }
+  }
+  remove([id]);
+  if (forwardMap) forwardMap.set(id, to);
+  return to;
+}
+
+// Where a former plain id lives now (see sealExisting). Only while unlocked.
+function forwardOf(id) {
+  if (!vault.isUnlocked()) return null;
+  load();
+  if (!forwardMap) {
+    forwardMap = new Map();
+    for (const rec of entries.values()) {
+      if (!rec.sealed) continue;
+      for (const f of view(rec)?.formerIds || []) forwardMap.set(f, rec.path);
+    }
+  }
+  const to = forwardMap.get(id);
+  return to && entries.has(to) ? to : null;
 }
 
 // Never let a bookkeeping failure break a generation that already succeeded: the user's
@@ -863,6 +953,69 @@ function archiveRefs() {
   return out;
 }
 
+// Repoint archived conversations from old ids to new ones ({ old: new }), after
+// sealExisting. Only the archives the inverted index says hold an old id are opened.
+// The file keeps its mtime — repointing a picture does not make an old conversation
+// new — so its entry in the reference cache is dropped by hand instead, or the next
+// lookup would trust the stale hits. Returns how many archive files changed.
+function rewriteArchiveRefs(map) {
+  let archive;
+  try { archive = require("./archive"); } catch { return 0; }
+  const refs = archiveRefs();
+  const files = new Set();
+  for (const id of Object.keys(map)) for (const r of refs[id] || []) files.add(r.archive);
+  let changed = 0;
+  for (const filename of files) {
+    const abs = path.join(config.ARCHIVES_DIR, filename);
+    try {
+      const st = fs.statSync(abs);
+      const data = JSON.parse(archive.readArchiveFile(abs));
+      let n = 0;
+      for (const msg of data.messages || []) n += repointMessage(msg, map);
+      if (!n) continue;
+      const tmp = `${abs}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, archive.encodeArchive(abs, data));
+      fs.utimesSync(tmp, st.atime, st.mtime);
+      fs.renameSync(tmp, abs);
+      changed++;
+    } catch (e) {
+      console.warn(`[gallery] could not repoint ${filename}: ${e.message}`);
+    }
+  }
+  if (files.size) {
+    const cache = loadRefsCache();
+    for (const f of files) delete cache[f];
+    try { fs.writeFileSync(REFS_CACHE, JSON.stringify(cache)); } catch { /* derived; rebuilt on demand */ }
+  }
+  return changed;
+}
+
+// Same per-segment encoding as the browser's galleryUrl: the month folder stays a path.
+const refUrl = (prefix, id) => prefix + String(id).split("/").map(encodeURIComponent).join("/");
+
+// Rewrite one message's media slots in place. Returns how many values changed.
+function repointMessage(msg, map) {
+  let n = 0;
+  const swap = (s) => {
+    if (typeof s !== "string") return s;
+    const prefix = REF_PREFIXES.find((p) => s.startsWith(p));
+    if (!prefix) return s;
+    const q = s.indexOf("?");
+    let id;
+    try { id = decodeURIComponent(q < 0 ? s.slice(prefix.length) : s.slice(prefix.length, q)); } catch { return s; }
+    const to = map[id];
+    if (!to) return s;
+    n++;
+    return refUrl(prefix, to) + (q < 0 ? "" : s.slice(q));
+  };
+  for (const f of REF_FIELDS) {
+    const v = msg[f];
+    if (Array.isArray(v)) msg[f] = v.map(swap);
+    else if (typeof v === "string") msg[f] = swap(v);
+  }
+  return n;
+}
+
 // ---------------------------------------------------------------- thumbnails
 
 const THUMB_EDGE = 360;
@@ -1026,11 +1179,25 @@ function handleEntry(req, res) {
     const u = new URL(req.url, "http://127.0.0.1");
     const id = u.searchParams.get("id") || "";
     if (deniedSealed(req, res, [id])) return;
-    const e = get(id, true);
+    let e = get(id, true);
+    if (!e && vault.sessionOf(req)) { const to = forwardOf(id); if (to) e = get(to, true); }
     if (!e) { sendJson(res, 404, { error: "not in gallery" }); return; }
     if (e.sealed) res.setHeader("Cache-Control", "no-store");
     sendJson(res, 200, e);
   } catch (e) { sendJson(res, 500, { error: e.message }); }
+}
+
+// A former plain id that has been encrypted since (sealExisting): send the caller to where
+// it lives now. Only a session that can read the sealed item learns that it exists —
+// anyone else gets the ordinary 404.
+function forwarded(req, res, prefix, id) {
+  if (!vault.sessionOf(req)) return false;
+  const to = forwardOf(id);
+  if (!to) return false;
+  const q = req.url.indexOf("?");
+  res.writeHead(307, { Location: refUrl(prefix, to) + (q < 0 ? "" : req.url.slice(q)), "Cache-Control": "no-store" });
+  res.end();
+  return true;
 }
 
 function handleFile(req, res) {
@@ -1039,6 +1206,7 @@ function handleFile(req, res) {
   const entry = get(id, true);
   const abs = entry && absPathOf(id);
   if (!entry || !abs || !fs.existsSync(abs)) {
+    if (!entry && forwarded(req, res, "/api/gallery/file/", id)) return;
     sendJson(res, 404, { error: "not in gallery" });
     return;
   }
@@ -1132,7 +1300,10 @@ async function handleThumb(req, res) {
   const id = idFromUrl(req.url, "/api/gallery/thumb/");
   if (deniedSealed(req, res, [id])) return;
   const entry = get(id, true);
-  if (!entry) { sendJson(res, 404, { error: "not in gallery" }); return; }
+  if (!entry) {
+    if (!forwarded(req, res, "/api/gallery/thumb/", id)) sendJson(res, 404, { error: "not in gallery" });
+    return;
+  }
   // ?s=<variant> asks for a smaller rendition. An ALLOWLIST, not a size: honouring
   // arbitrary dimensions would turn this into an open resampling service, one that fills
   // the gallery with derived files nothing ever deletes.
@@ -1295,6 +1466,38 @@ async function handleDelete(req, res) {
   } catch (e) { sendJson(res, 500, { error: e.message }); }
 }
 
+// { ids } — encrypt items already in the gallery. Needs an unlocked session: the result
+// must be readable by whoever asked, and the dedup key exists only while unlocked.
+// Answers { map: { old: new }, failed: [{ id, error }], archives } — the browser
+// repoints its own conversations from `map`; archives are repointed here.
+async function handleSeal(req, res) {
+  try {
+    const body = await readBody(req);
+    if (!vault.requireSession(req, res)) return;
+    const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(String))];
+    const map = {};
+    const failed = [];
+    for (const id of ids) {
+      // One item at a time, yielding in between: a long clip is read, encrypted and
+      // written in one go, and a batch of them must not hold every other request up.
+      await new Promise((r) => setImmediate(r));
+      try { const to = sealExisting(id); if (to) map[id] = to; }
+      catch (e) { failed.push({ id, error: e.message }); }
+    }
+    let archives = 0;
+    if (Object.keys(map).length) {
+      archives = rewriteArchiveRefs(map);
+      // The ledger is append-only: the plain lines (prompt, model, original file name)
+      // are still in it until it is rewritten.
+      compact();
+      // …and the browser may still hold the plain bytes in its HTTP cache (a file is
+      // cacheable for a day, a thumbnail for a week).
+      res.setHeader("Clear-Site-Data", "\"cache\"");
+    }
+    sendJson(res, 200, { ok: true, map, failed, archives });
+  } catch (e) { sendJson(res, 500, { error: e.message }); }
+}
+
 function handleStats(req, res) {
   try { sendJson(res, 200, stats(!!vault.sessionOf(req))); } catch (e) { sendJson(res, 500, { error: e.message }); }
 }
@@ -1362,14 +1565,16 @@ async function handleUpload(req, res) {
     // Pixel size, measured by the browser (it had already decoded the file). Optional —
     // an upload from a client that doesn't send it is still a perfectly good entry.
     const dim = (h) => { const n = parseInt(req.headers[h], 10); return Number.isFinite(n) && n > 0 ? n : undefined; };
-    // Attached in an encrypted chat (the page says so): filed sealed.
+    // Attached in an encrypted chat, or dropped on the gallery's 🔐 half (the page says
+    // so): filed sealed.
     const sealed = req.headers["x-gallery-sealed"] === "1";
     const e = record({ kind, mime, buffer, meta: { source: "upload", originalName: name, sealed,
                                                    width: dim("x-gallery-width"), height: dim("x-gallery-height") } });
     // The whole entry rides back, not just the id: on a dedup hit the caller wants to
     // SHOW which file it already had, and that file can be far older than any page it
     // is currently displaying — without this it would have no way to render it.
-    sendJson(res, 200, { id: e.path, deduped: !!e.deduped, kind, entry: e });
+    const { plainTwin, ...entry } = e;
+    sendJson(res, 200, { id: e.path, deduped: !!e.deduped, kind, entry, ...(plainTwin ? { plainTwin } : {}) });
   } catch (err) { sendJson(res, 500, { error: err.message }); }
 }
 
@@ -1403,7 +1608,7 @@ module.exports = {
   isSealed, readMedia, withPlainFile,
   setDisplayName, setHidden, setFolder, createFolder, renameFolder, deleteFolder, listFolders, absPathOf, probeSpecs,
   handleList, handleEntry, handleFile, handleThumb, handlePutThumb, handleDelete, handleDescribe, handleRate, handleStats,
-  handleRefs, handleCompact, handleImport, handleUpload, handleReveal, handleProbe,
+  handleRefs, handleCompact, handleImport, handleUpload, handleReveal, handleProbe, handleSeal, sealExisting,
   handleRename, handleHide, handleMove, handleFolderCreate, handleFolderRename, handleFolderDelete,
   backfill, missingSpecs,
   _reset() { entries = null; hashIndex = null; folders = null; },   // tests

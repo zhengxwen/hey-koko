@@ -349,4 +349,4 @@ async function moveArchives(req, res) {
   }
 }
 
-module.exports = { archiveConversation, listArchives, loadArchives, retitleArchive, deleteArchives, listArchiveDirs, moveArchives, readArchiveFile, scanArchiveFilenames };
+module.exports = { archiveConversation, listArchives, loadArchives, retitleArchive, deleteArchives, listArchiveDirs, moveArchives, readArchiveFile, scanArchiveFilenames, encodeArchive };
