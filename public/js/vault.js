@@ -721,9 +721,6 @@ function openMenu() {
   const active = getActiveTab();
   const menu = document.createElement("div");
   menu.className = "tagContextMenu vaultMenu";
-  const r = btn.getBoundingClientRect();
-  menu.style.left = `${r.left}px`;
-  menu.style.top = `${r.bottom + 4}px`;
   const item = (act, label, extra = "") => `<button type="button" class="vaultMenuItem" data-act="${act}" ${extra}>${escapeHtml(label)}</button>`;
   const parts = [`<div class="tagMenuHeader">${escapeHtml(t("vault_menuTitle"))}</div>`];
   if (vaultState.serverOld) parts.push(`<div class="vaultMenuWarn">${escapeHtml(t("vault_errServerOld"))}</div>`);
@@ -743,6 +740,12 @@ function openMenu() {
   }
   menu.innerHTML = parts.join("");
   document.body.appendChild(menu);
+  // The button sits just above the composer, so the menu opens upward — and is kept
+  // inside the window on the right, where the composer's buttons are.
+  const r = btn.getBoundingClientRect();
+  const m = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - m.width - 8))}px`;
+  menu.style.top = `${Math.max(8, r.top - m.height - 4)}px`;
   menu.addEventListener("mousedown", (e) => e.stopPropagation());
   menu.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-act]");
@@ -772,15 +775,17 @@ export function relocalizeVault() { refreshButton(); }
 export async function initVault() {
   setVaultSaveHook(scheduleSave);
   markLockedMedia();
-  const tools = document.querySelector(".tabBarTools");
-  if (tools && !document.querySelector("#vaultBtn")) {
+  // Among the composer's small toggles, right of 🗒️ (sticky notes) — the user's call.
+  const floats = document.querySelector(".composerFloatBtns");
+  if (floats && !document.querySelector("#vaultBtn")) {
     btn = document.createElement("button");
     btn.id = "vaultBtn";
     btn.type = "button";
-    btn.className = "bgJobsBtn vaultBtn";
+    btn.className = "composerFloatBtn vaultBtn";
     btn.innerHTML = `<span class="vaultBtnIcon">🔐</span>`;
     btn.addEventListener("click", (e) => { e.stopPropagation(); openMenu(); });
-    tools.appendChild(btn);
+    const sticky = floats.querySelector("#stickyToggle");
+    if (sticky) sticky.after(btn); else floats.appendChild(btn);
   }
   for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) document.addEventListener(ev, onActivity, { passive: true, capture: true });
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshStatus(); });

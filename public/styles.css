@@ -10100,12 +10100,10 @@ body.isResizingComposer {
 
 
 /* ===== Encryption (js/vault.js) ===== */
-/* 🔐 opens a second column beside + (same chrome as ☰): a third button stacked under
-   + and ☰ would be taller than the tab bar. + and ☰ keep their places. */
-.tabBarTools { display: grid; grid-template-rows: auto auto; grid-auto-flow: column; }
+/* 🔐 is one of the composer's small toggles, right of 🗒️ (.composerFloatBtn). */
 .vaultDlgBtns > button:disabled { opacity: 0.45; cursor: default; }
 .vaultBtn.isUnlocked { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
-.vaultBtnIcon { font-size: 16px; line-height: 1; }
+.vaultBtnIcon { font-size: inherit; line-height: 1; }
 .tabVaultMark { margin-right: 3px; font-size: 0.85em; }
 .chatTab.isSealed .tabTitle { color: var(--muted); font-style: italic; }
 
