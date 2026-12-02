@@ -6492,6 +6492,7 @@ const PROMPTS = {
     skillGuideSummary: "\u{1F4DA} Full guide (click to view)",
     // Sticky notes (sticky.js). The rules ride in the system prompt only while the tab has
     // notes; the notes themselves are prepended to the newest user turn.
+    stickyNoneRule: `Sticky notes: no note is in your view in this conversation now — it was removed, or the user hid it from you. Earlier replies here edited notes with <sticky-…> tags; do not write any of those tags now, there is no note for them to change. When the user asks to change something that was in a note, first say you can't see that note in this chat (they can attach it again, or unhide it), then give the changed text in your reply. Never say a note was changed.`,
     stickyRules: `This conversation has "sticky notes" attached: documents kept apart from the chat, which the user watches in a side panel. The [Sticky notes] block before the user's message holds their complete current text.
 
 When the user asks you to write, change or tidy up something that lives in a sticky note, change the note itself — do not put the content in your reply:
@@ -6609,6 +6610,7 @@ text
     skillCaveatsNote: (list) => `【重要——以下各条与指南冲突时以这里为准】：${list}`,
     skillFlagsNote: (sizes) => `派发行还可以携带【可选】附加项——只在用户明确要求对应效果时才加，绝不主动堆砌：(1) \`Nx\` 多版本（2–8），必须【紧跟 /imagine】、写在所有 flag 之前——\`/imagine 4x -m …\`——同一提示词渲染 N 版。${sizes.length ? `(2) \`--size <档位>\`，接在 --second 之后，设定画幅尺寸与横竖方向；这个模型【只接受】这些档位：${sizes.map((s) => { const tok = (s && s.token) || s; if (!(s && s.max)) return tok; const m = /^(\d+)x(\d+)$/.exec(tok); return `${tok}（原生最高档${m ? `·${+m[1] >= +m[2] ? "横版" : "竖版"}` : ""}）`; }).join(", ")}（带 "-portrait" 的是竖版）。提示词里描述了竖构图，派发行就【必须】带竖版档位——否则渲染仍出横版、构图全毁，性质和时长错位一样。` : ""}【绝不要】发明其他 flag：未知 flag 会让整条派发行报错，代码块无法运行。`,
     skillGuideSummary: "\u{1F4DA} 指南全文（点开查看）",
+    stickyNoneRule: `便签：这个对话里现在没有你能看到的便签——它被移走了，或者用户把它对你隐藏了。之前的回复用 <sticky-…> 标签改过便签；现在不要再写这类标签，没有便签可改。用户要改原来在便签里的内容时，先说明你在这个对话里看不到那张便签（用户可以重新挂上，或者取消隐藏），再把改好的内容直接写在回复里。不要说便签已经改好。`,
     stickyRules: `本对话挂着「便签」：独立于聊天记录的文档，用户在旁边的面板里看着它们。用户消息前面的 [便签] 块是它们此刻的完整内容。
 
 当用户要你写、改、整理便签里的内容时，直接改便签，不要把内容写进回复：
@@ -6725,6 +6727,7 @@ text
     skillCaveatsNote: (list) => `【重要——以下各條與指南衝突時以這裡為準】：${list}`,
     skillFlagsNote: (sizes) => `派發行還可以攜帶【可選】附加項——只在使用者明確要求對應效果時才加，絕不主動堆砌：(1) \`Nx\` 多版本（2–8），必須【緊跟 /imagine】、寫在所有 flag 之前——\`/imagine 4x -m …\`——同一提示詞渲染 N 版。${sizes.length ? `(2) \`--size <檔位>\`，接在 --second 之後，設定畫幅尺寸與橫豎方向；這個模型【只接受】這些檔位：${sizes.map((s) => { const tok = (s && s.token) || s; if (!(s && s.max)) return tok; const m = /^(\d+)x(\d+)$/.exec(tok); return `${tok}（原生最高檔${m ? `·${+m[1] >= +m[2] ? "橫版" : "直版"}` : ""}）`; }).join(", ")}（帶 "-portrait" 的是直版）。提示詞裡描述了直構圖，派發行就【必須】帶直版檔位——否則渲染仍出橫版、構圖全毀，性質和時長錯位一樣。` : ""}【絕不要】發明其他 flag：未知 flag 會讓整條派發行報錯，代碼塊無法執行。`,
     skillGuideSummary: "\u{1F4DA} 指南全文（點開查看）",
+    stickyNoneRule: `便籤：這個對話裡現在沒有你能看到的便籤——它被移走了，或者使用者把它對你隱藏了。之前的回覆用 <sticky-…> 標籤改過便籤；現在不要再寫這類標籤，沒有便籤可改。使用者要改原本在便籤裡的內容時，先說明你在這個對話裡看不到那張便籤（使用者可以重新掛上，或者取消隱藏），再把改好的內容直接寫在回覆裡。不要說便籤已經改好。`,
     stickyRules: `本對話掛著「便籤」：獨立於聊天記錄的文件，使用者在旁邊的面板裡看著它們。使用者訊息前面的 [便籤] 區塊是它們此刻的完整內容。
 
 當使用者要你寫、改、整理便籤裡的內容時，直接改便籤，不要把內容寫進回覆：

@@ -249,9 +249,16 @@ export const tabsUsing = (id) => state.tabs.filter((t) => tabStickyIds(t).includ
 
 // The rules ride in the system prompt, and only while the tab has notes attached: the
 // system prompt then stays byte-identical turn after turn.
+// With no note in the model's view (removed, or hidden 🙈) the rules and notes drop out,
+// but the history still shows it editing notes with real tags, and it carries on: a
+// made-up id, a made-up "original" to find, and "done" in the reply (DeepSeek-V4.1 after
+// its note was deleted; receipt "not applied — no such note in this chat"). So that
+// state gets one line of its own saying there is nothing to edit now.
 export function stickySystemRules(tab) {
-  return sentStickies(tab).length ? `\n\n${getPrompt("stickyRules")}` : "";
+  if (sentStickies(tab).length) return `\n\n${getPrompt("stickyRules")}`;
+  return wroteStickies(tab) ? `\n\n${getPrompt("stickyNoneRule")}` : "";
 }
+const wroteStickies = (tab) => (tab?.messages || []).some((m) => m.role === "assistant" && (m.stickyOps?.length || hasStickyTags(m.content)));
 
 const attr = (s) => String(s ?? "").replace(/["\r\n]+/g, " ").trim();
 
