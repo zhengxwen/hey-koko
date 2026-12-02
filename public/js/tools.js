@@ -4,7 +4,7 @@
 // Tool definitions + executors for the agentic (tool-calling) chat loop.
 // The model decides when to call these; we run them locally and feed back results.
 import { dom, state } from './state.js';
-import { getPrompt, getPromptLanguage } from './i18n.js';
+import { getPrompt, getPromptLanguage, timeZoneLabel } from './i18n.js';
 import { parseRemind, addReminder, describeReminder } from './proactive.js';
 import { addMemory } from './memory.js';
 
@@ -13,7 +13,7 @@ export const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "get_datetime",
-      description: "Get the current local date, time and weekday. Use whenever the user asks about 'now', today, the current date or time.",
+      description: "Get the current local date, time, weekday and time zone. Use whenever the user asks about 'now', today, the current date or time.",
       parameters: { type: "object", properties: {} },
     },
   },
@@ -132,9 +132,10 @@ function embedModel() {
 }
 
 function getDatetime() {
-  return new Date().toLocaleString(undefined, {
+  const d = new Date();
+  return d.toLocaleString(undefined, {
     weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit",
-  });
+  }) + ` (${timeZoneLabel(d)})`;
 }
 
 function calculate(expr) {

@@ -974,7 +974,7 @@ const UI = {
     toolsGroup_knowledge: "Memory & knowledge",
     toolsGroup_actions: "Actions — these change your data",
     tool_get_datetime: "Date & time",
-    toolDesc_get_datetime: "Look up the current date, time and weekday.",
+    toolDesc_get_datetime: "Look up the current date, time, weekday and time zone.",
     tool_calculate: "Calculator",
     toolDesc_calculate: "Evaluate arithmetic instead of doing the math in its head.",
     tool_web_search: "Web search",
@@ -3112,7 +3112,7 @@ const UI = {
     toolsGroup_knowledge: "记忆与知识库",
     toolsGroup_actions: "操作类——会改动你的数据",
     tool_get_datetime: "日期时间",
-    toolDesc_get_datetime: "查询当前日期、时间和星期。",
+    toolDesc_get_datetime: "查询当前日期、时间、星期和时区。",
     tool_calculate: "计算器",
     toolDesc_calculate: "用算式求值，而不是让模型心算。",
     tool_web_search: "联网搜索",
@@ -5241,7 +5241,7 @@ const UI = {
     toolsGroup_knowledge: "記憶與知識庫",
     toolsGroup_actions: "操作類——會改動你的資料",
     tool_get_datetime: "日期時間",
-    toolDesc_get_datetime: "查詢目前日期、時間和星期。",
+    toolDesc_get_datetime: "查詢目前日期、時間、星期和時區。",
     tool_calculate: "計算機",
     toolDesc_calculate: "用算式求值，而不是讓模型心算。",
     tool_web_search: "聯網搜尋",
@@ -6434,7 +6434,7 @@ const PROMPTS = {
     nameInstructionMulti: (names) => `The user has provided these names for you to use: ${names.map(n => `"${n}"`).join(", ")}. Naturally choose one based on the chat context; don't always use the same one.`,
     imageNamesContext: (n, list) => `[Attached ${n} image(s), in order: ${list}. When the user refers to an image by its filename, map it to this order.]`,
     imageDedupContext: (n, list) => `[This turn has the same ${n} image(s) that a later turn attaches${list ? `, in this order: ${list}` : ""}. To save context they are sent once, with that later turn \u2014 treat them as present here, in the same order.]`,
-    currentTimeContext: (d) => { const w = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][d.getDay()]; const p = (n) => String(n).padStart(2, "0"); return `[Current time: ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${w} ${p(d.getHours())}:${p(d.getMinutes())}. Be aware of the time when it naturally matters; don't recite it.]`; },
+    currentTimeContext: (d) => { const w = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"][d.getDay()]; const p = (n) => String(n).padStart(2, "0"); return `[Current time: ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${w} ${p(d.getHours())}:${p(d.getMinutes())} (${timeZoneLabel(d)}). Be aware of the time when it naturally matters; don't recite it.]`; },
     timeGapContext: (hours) => { let s; if (hours < 24) s = `${Math.round(hours)} hour(s)`; else if (hours < 24 * 7) s = `${Math.round(hours / 24)} day(s)`; else s = `${Math.round(hours / (24 * 7))} week(s)`; return `[The user is replying about ${s} after the previous message. If it fits, acknowledge the gap naturally; don't make it awkward.]`; },
     compactSummary: "You are a conversation summary assistant. Compress the following conversation into a concise summary, retaining all important information, key decisions, code snippets, and conclusions. The summary should let someone quickly understand what was discussed. Output in English.",
     compactUserPrompt: "Please compress the above conversation into a summary. Keep key information, remove pleasantries and repetition.",
@@ -6553,7 +6553,7 @@ text
     nameInstructionMulti: (names) => `用户提供了以下称呼供你选用：${names.map(n => `"${n}"`).join("、")}。请根据当前聊天内容和语境，自然地选择其中一个或多个来称呼用户，不需要每次都用，也不要每次都一样。`,
     imageNamesContext: (n, list) => `【本条附带 ${n} 张图片，按顺序依次为：${list}。当用户用文件名指代某张图片时，请据此对应到相应的图。】`,
     imageDedupContext: (n, list) => `【本条附带的 ${n} 张图片与后面某条消息是同一份文件${list ? `，顺序依次为：${list}` : ""}。为节省上下文，它们只随后面那条发送一次——请视为此处也有这些图，且顺序相同。】`,
-    currentTimeContext: (d) => { const w = ["日","一","二","三","四","五","六"][d.getDay()]; const p = (n) => String(n).padStart(2, "0"); return `【当前时间：${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 周${w} ${p(d.getHours())}:${p(d.getMinutes())}。在自然相关时可以体现你知道现在几点，但不要生硬复述时间。】`; },
+    currentTimeContext: (d) => { const w = ["日","一","二","三","四","五","六"][d.getDay()]; const p = (n) => String(n).padStart(2, "0"); return `【当前时间：${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 周${w} ${p(d.getHours())}:${p(d.getMinutes())}（${timeZoneLabel(d)}）。在自然相关时可以体现你知道现在几点，但不要生硬复述时间。】`; },
     timeGapContext: (hours) => { let s; if (hours < 24) s = `${Math.round(hours)} 小时`; else if (hours < 24 * 7) s = `${Math.round(hours / 24)} 天`; else s = `${Math.round(hours / (24 * 7))} 周`; return `【用户距上一条消息约 ${s} 后才回复。若合适可以自然地体现你注意到了这段间隔，但别显得刻意。】`; },
     compactSummary: "你是一个对话摘要助手。请将以下对话内容压缩为简明扼要的摘要，保留所有重要信息、关键决定、代码片段和结论。摘要应该让人能快速了解之前聊了什么。用中文输出。",
     compactUserPrompt: "请将以上对话压缩为摘要。保留关键信息，去除寒暄和重复内容。",
@@ -6669,7 +6669,7 @@ text
     nameInstructionMulti: (names) => `使用者提供了以下稱呼供你選用：${names.map(n => `「${n}」`).join("、")}。請根據當前聊天內容和語境，自然地選擇其中一個或多個來稱呼使用者，不需要每次都用，也不要每次都一樣。`,
     imageNamesContext: (n, list) => `【本條附帶 ${n} 張圖片，按順序依次為：${list}。當使用者用檔名指代某張圖片時，請據此對應到相應的圖。】`,
     imageDedupContext: (n, list) => `【本條附帶的 ${n} 張圖片與後面某條訊息是同一份檔案${list ? `，順序依次為：${list}` : ""}。為節省上下文，它們只隨後面那條發送一次——請視為此處也有這些圖，且順序相同。】`,
-    currentTimeContext: (d) => { const w = ["日","一","二","三","四","五","六"][d.getDay()]; const p = (n) => String(n).padStart(2, "0"); return `【目前時間：${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 週${w} ${p(d.getHours())}:${p(d.getMinutes())}。在自然相關時可以體現你知道現在幾點，但不要生硬複述時間。】`; },
+    currentTimeContext: (d) => { const w = ["日","一","二","三","四","五","六"][d.getDay()]; const p = (n) => String(n).padStart(2, "0"); return `【目前時間：${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 週${w} ${p(d.getHours())}:${p(d.getMinutes())}（${timeZoneLabel(d)}）。在自然相關時可以體現你知道現在幾點，但不要生硬複述時間。】`; },
     timeGapContext: (hours) => { let s; if (hours < 24) s = `${Math.round(hours)} 小時`; else if (hours < 24 * 7) s = `${Math.round(hours / 24)} 天`; else s = `${Math.round(hours / (24 * 7))} 週`; return `【使用者距上一條訊息約 ${s} 後才回覆。若合適可以自然地體現你注意到了這段間隔，但別顯得刻意。】`; },
     compactSummary: "你是一個對話摘要助手。請將以下對話內容壓縮為簡明扼要的摘要，保留所有重要資訊、關鍵決定、程式碼片段和結論。摘要應該讓人能快速了解之前聊了什麼。用繁體中文輸出。",
     compactUserPrompt: "請將以上對話壓縮為摘要。保留關鍵資訊，去除寒暄和重複內容。",
@@ -6806,6 +6806,19 @@ export function t(key, vars, langOverride) {
  * Get a prompt template value.
  * Fallback chain: requested → zh (if zh-Hant) → en
  */
+// The time zone a clock reading belongs to, for the model: "America/Chicago, UTC-6".
+// A bare "22:50" leaves the model to guess the zone, and it guesses from the language:
+// DeepSeek took a Chinese-speaking user in Chicago to be on UTC+8 and answered "what time
+// is it in Beijing?" with the local time. Used by currentTimeContext and get_datetime.
+export function timeZoneLabel(d = new Date()) {
+  const off = -d.getTimezoneOffset();
+  const h = Math.floor(Math.abs(off) / 60), m = Math.abs(off) % 60;
+  const utc = `UTC${off < 0 ? "-" : "+"}${h}${m ? ":" + String(m).padStart(2, "0") : ""}`;
+  let zone = "";
+  try { zone = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch { /* old engines */ }
+  return zone && zone !== "UTC" ? `${zone}, ${utc}` : utc;   // not "UTC, UTC+0"
+}
+
 export function getPrompt(key, ...args) {
   const lang = getPromptLanguage();
   let val = PROMPTS[lang]?.[key];
