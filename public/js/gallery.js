@@ -15,7 +15,7 @@ import { anySealedTab, ensureUnlocked, vaultState } from './vault.js';   // encr
 import { t } from './i18n.js';
 import { galleryIdOf, galleryThumbUrl, galleryUrl, GALLERY_PREFIX } from './utils.js';
 import { saveTabsNow } from './settings.js';
-import { switchTab } from './tabs.js';
+import { switchTab, setCloseTabNote } from './tabs.js';
 import { openArchivedChat } from './archive.js';
 import { openVideoEditor } from './video-edit.js';
 import { toggleBgDrawer } from './bg-jobs.js';
@@ -1779,15 +1779,16 @@ export async function sealItems(ids, { intro } = {}) {
   return moved.length > 0;
 }
 
-// Point every message in the open conversations at the sealed ids ({ old: new }). The
-// same slots the reference scan reads; a thumbnail slot stays a thumbnail slot.
-function repointTabs(map) {
+// Point every message in the open conversations — or just in `tabs` — at new ids
+// ({ old: new }): the sealed ones, a chat's own copy. The same slots the reference scan
+// reads; a thumbnail slot stays a thumbnail slot.
+function repointTabs(map, tabs = state.tabs) {
   const swap = (v) => {
     const to = map[galleryIdOf(v)];
     if (!to) return v;
     return v.startsWith(GALLERY_PREFIX) ? galleryUrl(to) : galleryThumbUrl(to);
   };
-  for (const tab of state.tabs || []) {
+  for (const tab of tabs || []) {
     for (const msg of tab.messages || []) {
       for (const f of LIVE_REF_FIELDS) {
         if (Array.isArray(msg[f])) msg[f] = msg[f].map(swap);
@@ -1810,11 +1811,23 @@ async function tidy() {
   await loadArchiveRefs();
   // hidden=include: a hidden file is still on disk taking space, and "nothing points at
   // it" is exactly the verdict that makes it worth deleting rather than just tucking away.
-  const all = await fetch("/api/gallery/list?limit=500&hidden=include").then((r) => r.json()).catch(() => ({ items: [] }));
-  const orphans = (all.items || []).filter((e) => {
+  // owned=include for the same reason: a chat's own file nothing holds any more (its chat
+  // closed while the server was away, or the archive that kept it was deleted since).
+  const all = await fetch("/api/gallery/list?limit=500&hidden=include&owned=include").then((r) => r.json()).catch(() => ({ items: [] }));
+  let orphans = (all.items || []).filter((e) => {
     const r = refsFor(e.path);
     return !r.live.length && !r.archived.length;
   });
+  // Those go back to the gallery first, so they can be seen — and ticked — like any
+  // other file. A copy whose original is still there is folded into it instead: there
+  // is nothing left of it to tick.
+  const strays = orphans.filter((e) => e.ownerTab);
+  if (strays.length) {
+    const back = await postJson("/api/gallery/unclaim", { ids: strays.map((e) => e.path) }).catch(() => null);
+    const folded = new Set(Object.keys(back?.map || {}));
+    orphans = orphans.filter((e) => !folded.has(e.path));
+    for (const e of strays) entryCache.delete(e.path);
+  }
   // Not alert(): it freezes a headless run outright, and this is a status, not a question.
   if (!orphans.length) { flashStats(t("gal_tidyNone")); return; }
   // Clear the facets first. Ticking files the filter is hiding would show a count with
@@ -1835,7 +1848,8 @@ async function tidy() {
   // 240 sit above 200 visible ticks and look like a bug.
   const offPage = orphans.length - orphans.filter((e) => items.some((x) => x.path === e.path)).length;
   flashStats(t("gal_tidyPicked", { n: orphans.length, size: fmtSize(bytes) })
-    + (offPage > 0 ? ` ${t("gal_tidyOffPage", { n: offPage })}` : ""), 9000);
+    + (offPage > 0 ? ` ${t("gal_tidyOffPage", { n: offPage })}` : "")
+    + (strays.length ? ` ${t("own_tidyStrays", { n: strays.length })}` : ""), 9000);
 }
 
 let archiveRefsLoaded = false;   // "" and {} are both real answers — a flag, not a size check
@@ -1873,6 +1887,153 @@ export async function deleteGalleryFiles(ids) {
   if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
   await refreshStrip().catch(() => {});
   return { ok: true, ...out };
+}
+
+// ---------------------------------------------------------------------------
+// A chat's own files (📎 on a bubble's picture or clip). A conversation can take a file
+// for itself: it leaves the grid and the strip, and it is deleted when the chat lets go
+// of it — the chat closed or cleared, or the last bubble showing it removed — unless an
+// archive still holds it. Server: claimForChat / releaseOwned in server/gallery.js.
+// ---------------------------------------------------------------------------
+
+async function postJson(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(out.error || `HTTP ${r.status}`), { status: r.status });
+  return out;
+}
+
+// Every gallery id these messages point at, in any media slot, by either prefix.
+function idsInMessages(messages) {
+  const ids = new Set();
+  for (const msg of messages || []) {
+    for (const f of LIVE_REF_FIELDS) {
+      const v = msg?.[f];
+      const arr = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
+      for (const s of arr) { const id = galleryIdOf(s); if (id) ids.add(id); }
+    }
+  }
+  return ids;
+}
+
+// What every open conversation (but `except`) points at — one scan, not one per id.
+const liveIdSet = (except) => idsInMessages((state.tabs || []).filter((tb) => tb !== except).flatMap((tb) => tb.messages || []));
+
+// A request that 423s on an encrypted file: unlock, then try once more.
+async function withUnlock(fn) {
+  try { return await fn(); }
+  catch (e) {
+    if (e.status !== 423 || !(await ensureUnlocked())) throw e;
+    return fn();
+  }
+}
+
+const refreshViews = async () => {
+  if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
+  await refreshStrip().catch(() => {});
+};
+
+// 📎 on a file in the gallery: `tab` takes it. When nothing but this chat uses it, the
+// file itself becomes the chat's and leaves the gallery. When another chat or an archive
+// uses it too, those keep the gallery's file and this chat gets a copy of its own — the
+// one case that costs disk, so the one case that asks. "This chat" includes the archive
+// it was saved to (tab.sourceArchive): that is the same conversation, not someone else.
+// Resolves to { id, copied } — `id` is what the chat points at now — or null.
+export async function claimForChat(id, tab) {
+  if (!id || !tab) return null;
+  await loadArchiveRefs();
+  const r = refsFor(id);
+  const chats = new Set(r.live.filter((h) => h.tabId !== tab.id).map((h) => h.tabId));
+  const archives = new Set(r.archived.map((a) => a.archive).filter((a) => a !== tab.sourceArchive));
+  const copy = chats.size + archives.size > 0;
+  if (copy && !confirm(t("own_confirmCopy", { chats: chats.size, archives: archives.size }))) return null;
+  let out;
+  try { out = await withUnlock(() => postJson("/api/gallery/claim", { id, tab: tab.id, copy })); }
+  catch (e) { alert(t("own_failed", { error: e.message })); return null; }
+  if (out.entry) entryCache.set(out.id, out.entry);
+  if (out.copied) {
+    repointTabs({ [id]: out.id }, [tab]);
+    try { await saveTabsNow(); } catch (e) { console.error("[gallery] saving the repointed chat failed:", e); }
+  } else {
+    selectedIds.delete(id);
+    if (selected?.path === id) selected = null;
+  }
+  await refreshViews();
+  return { id: out.id, copied: !!out.copied };
+}
+
+// 📎 on a chat's own file: back to the gallery. A copy whose original is still there is
+// folded into it, which repoints every open chat (and, server-side, every archive) at
+// the original. Resolves to the id the chats point at now, or null.
+export async function returnToGallery(id) {
+  if (!id) return null;
+  let out;
+  try { out = await withUnlock(() => postJson("/api/gallery/unclaim", { id })); }
+  catch (e) { alert(t("own_failed", { error: e.message })); return null; }
+  const to = out.ids?.[0] || id;
+  entryCache.delete(id);
+  entryCache.delete(to);
+  if (Object.keys(out.map || {}).length) {
+    repointTabs(out.map);
+    try { await saveTabsNow(); } catch (e) { console.error("[gallery] saving the repointed chats failed:", e); }
+  }
+  // Back on the strip, lit like anything new, so it is plain where it went.
+  onMediaAdded([to]);
+  if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
+  return to;
+}
+
+// A chat let go of these files (bubbles removed, the chat closed or cleared). The ones
+// that are some chat's own and that no open chat still shows get deleted; the server
+// checks the archives and ignores anything that is not chat-owned, so `ids` may be every
+// file the chat ever showed. A locked encrypted chat could show anything — then only
+// `owner`'s own files are let go of, and nothing at all without an owner.
+export async function releaseChatMedia(ids, owner) {
+  const live = liveIdSet(null);
+  const list = [...new Set(ids || [])].filter((id) => id && !live.has(id));
+  if (!list.length) return [];
+  const narrow = anySealedTab();
+  if (narrow && !owner) return [];
+  try {
+    const out = await postJson("/api/gallery/release", { ids: list, ...(narrow ? { owner } : {}) });
+    for (const id of out.removed || []) entryCache.delete(id);
+    return out.removed || [];
+  } catch (e) {
+    console.warn("[gallery] could not let go of a chat's files:", e.message);
+    return [];
+  }
+}
+
+// One chat's own files that would go with it: none of them archived, none shown by
+// another open chat. Quick or nothing — this stands between a click and a question.
+async function doomedWith(tab) {
+  let items = [];
+  try {
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined;
+    items = (await fetch(`/api/gallery/owned?tab=${encodeURIComponent(tab.id)}`, { signal }).then((r) => r.json())).items || [];
+  } catch { return []; }
+  if (!items.length) return [];
+  const others = liveIdSet(tab);
+  return items.filter((o) => !o.archived && !others.has(o.id));
+}
+
+// The words the close / clear question gets for them ("" when there are none).
+export async function chatOwnedNote(tab) {
+  if (!tab) return "";
+  const doomed = await doomedWith(tab);
+  return doomed.length ? `\n\n${t("own_closeNote", { n: doomed.length })}` : "";
+}
+
+// The chat `tabId` is gone, or emptied: let go of its own files and of everything its
+// old messages showed.
+export async function releaseTabMedia(tabId, messages) {
+  if (!tabId) return [];
+  let owned = [];
+  try {
+    owned = ((await fetch(`/api/gallery/owned?tab=${encodeURIComponent(tabId)}`).then((r) => r.json())).items || []).map((o) => o.id);
+  } catch { /* server away: whatever is left is 🧹's */ }
+  // Nothing to repaint: none of these were ever on the grid or the strip.
+  return releaseChatMedia([...owned, ...idsInMessages(messages)], tabId);
 }
 
 // The gallery's filter controls are the single definition of "which media are we talking
@@ -2134,6 +2295,12 @@ export function initGallery() {
   // keeps the row's own scrolling off the main thread's critical path.
   el("galleryStripRow")?.addEventListener("scroll", onStripScroll, { passive: true });
   window.addEventListener("hk-media-added", (ev) => onMediaAdded(ev.detail && ev.detail.ids));
+  // A chat's own files go with it (📎): said in the close question, done once it is closed.
+  setCloseTabNote(chatOwnedNote);
+  window.addEventListener("hk-tab-closed", (ev) => {
+    const { tabId, tab } = ev.detail || {};
+    releaseTabMedia(tabId, tab?.messages);
+  });
   wireDropZone(el("galleryOverlay"));
   wireDropZone(el("galleryStrip"));
   refreshStrip();

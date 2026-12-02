@@ -642,6 +642,10 @@ const server = http.createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/gallery/import") { gallery.handleImport(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/upload") { gallery.handleUpload(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/seal") { gallery.handleSeal(req, res); return; }
+  if (req.method === "GET" && req.url.startsWith("/api/gallery/owned")) { gallery.handleOwned(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/claim") { gallery.handleClaim(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/unclaim") { gallery.handleUnclaim(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/release") { gallery.handleRelease(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/reveal") { gallery.handleReveal(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/rename") { gallery.handleRename(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/hide") { gallery.handleHide(req, res); return; }

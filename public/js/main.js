@@ -1268,16 +1268,20 @@ dom.chatForm.addEventListener("drop", async (event) => {
 });
 
 // Clear chat button
-dom.clearChat.addEventListener("click", () => {
+dom.clearChat.addEventListener("click", async () => {
   // Wiping a conversation has no undo, and the button sits among export/import — one
   // slip and the whole thread is gone. Ask first, and say how much is at stake. An
   // empty chat has nothing to lose, so it just clears.
   const tab = getActiveTab();
   const n = (tab.messages || []).length;
-  if (n && !confirm(t("confirm_clearChat", { n }))) return;
+  // The chat's own pictures and clips (📎) go with what it showed — say so in the question.
+  const g = await import("./gallery.js");
+  if (n && !confirm(t("confirm_clearChat", { n }) + await g.chatOwnedNote(tab))) return;
+  const gone = tab.messages;
   tab.messages = [];
   saveChat();
   renderChat();
+  g.releaseTabMedia(tab.id, gone);
 });
 
 // Export chat

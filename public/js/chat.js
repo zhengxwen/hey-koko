@@ -16,7 +16,8 @@ import { getActiveTab, getTab, createTab, switchTab, renderTabs, renderAttachmen
 import { renderSealedChat } from './vault.js';
 import { parseNoteCommand, parseImagineCommands, videoThumbnail, extractKeyFrames, comfyModelSupportsRefMask } from './image-gen.js';
 import { openMaskModal } from './mask-paint.js';
-import { galleryRefsFor, deleteGalleryFiles, galleryRateWidget, galleryEntryCached, openGalleryAt } from './gallery.js';
+import { galleryRefsFor, deleteGalleryFiles, galleryRateWidget, galleryEntryCached, openGalleryAt,
+         claimForChat, returnToGallery, releaseChatMedia, releaseTabMedia } from './gallery.js';
 import { parseVoiceCommand } from './voice-gen.js';
 import { translateMessage } from './translate.js';
 import { parseUrlCommand } from './url-fetch.js';
@@ -3804,7 +3805,9 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
 
   // Handle /clear command
   if (content && /^\/clear\s*$/.test(content)) {
+    const gone = tab.messages;
     tab.messages = [];
+    releaseTabMedia(tab.id, gone);   // the chat's own files went with what it showed
     delete tab.ctxPromptTokens;
     delete tab.ctxEvalTokens;
     delete tab.ctxTokensPerSec;
@@ -4295,11 +4298,28 @@ async function openRatePopover(btn, id) {
   _ratePopover = { el: pop, onKey, onAway };
 }
 
+// 📎 — whether this file is a chat's own (not the gallery's). Lit and in 🎨's corner when
+// it is: there is no gallery tile for 🎨 to show, and "this one is the chat's" is
+// information, so it stays visible like a score does.
+function paintOwnButton(own, jump, entry, live) {
+  const owned = !!entry?.ownerTab;
+  own.classList.toggle("isOn", owned);
+  own.setAttribute("aria-pressed", owned ? "true" : "false");
+  // Outside a live bubble (an archive's read-only view) it only says what the file is.
+  // (Not `disabled`: a disabled button shows no tooltip, and the tooltip is the point.)
+  own.hidden = !live && !owned;
+  own.classList.toggle("isStatic", !live);
+  own.title = !live ? t("own_viewHint") : owned ? t("own_ownedHint") : t("own_claimHint");
+  own.setAttribute("aria-label", own.title);
+  jump.hidden = owned;
+}
+
 // The corner buttons on a generated picture/clip: ★ score at the bottom-left, 🎨 "show
-// me this one in the gallery" at the top-left, and — clips only — ✂️ straight into the
-// editor. They land in different corners, so each is positioned on its own (CSS) and
-// this only has to hand them back: a fragment rather than a wrapper.
-function makeMediaCornerButtons(id, kind) {
+// me this one in the gallery" at the top-left, 📎 "this chat's own" beside it, and —
+// clips only — ✂️ straight into the editor. They land in different corners, so each is
+// positioned on its own (CSS) and this only has to hand them back: a fragment rather
+// than a wrapper. `live`: a bubble of the open chat, where 📎 can act.
+function makeMediaCornerButtons(id, kind, { live = false } = {}) {
   const row = document.createDocumentFragment();
 
   const btn = document.createElement("button");
@@ -4308,9 +4328,6 @@ function makeMediaCornerButtons(id, kind) {
   btn.dataset.rateId = id;
   btn.setAttribute("aria-label", t("rate_btnUnrated"));
   paintRateButton(btn, null);
-  // The score is on disk, not in the message — read it once per file per session
-  // (galleryEntryCached), then paint. A miss leaves the empty ☆.
-  galleryEntryCached(id).then((e) => { if (e) paintRateButton(btn, e.rating ?? null); });
   btn.addEventListener("click", (e) => {
     e.stopPropagation();       // don't open the lightbox
     if (_ratePopover) { closeRatePopover(); return; }   // second press closes it
@@ -4330,6 +4347,36 @@ function makeMediaCornerButtons(id, kind) {
     openGalleryAt(id);         // clears the facets, un-hides a hidden file, reveals the tile
   });
   row.appendChild(jump);
+
+  // 📎 — take the file out of the gallery and into this chat, or hand it back.
+  const own = document.createElement("button");
+  own.type = "button";
+  own.className = "mediaOwnBtn";
+  own.textContent = "\u{1F4CE}";
+  paintOwnButton(own, jump, null, live);
+  own.addEventListener("click", async (e) => {
+    e.stopPropagation();       // don't open the lightbox / viewer
+    closeRatePopover();
+    const tab = getActiveTab();
+    if (!live || own.dataset.busy || !tab) return;
+    own.dataset.busy = "1";
+    try {
+      const entry = await galleryEntryCached(id);
+      if (!entry) return;      // the file is gone — nothing to own
+      if (entry.ownerTab) await returnToGallery(id);
+      else await claimForChat(id, tab);
+    } finally { delete own.dataset.busy; }
+    renderChat();              // a copy changed this chat's references; either way, repaint
+  });
+  row.appendChild(own);
+
+  // The score and the owner are on disk, not in the message — read once per file per
+  // session (galleryEntryCached), then paint. A miss leaves the empty ☆.
+  galleryEntryCached(id).then((e) => {
+    if (!e) return;
+    paintRateButton(btn, e.rating ?? null);
+    paintOwnButton(own, jump, e, live);
+  });
 
   // ✂️ — clips only, right of 🎨. The gallery's detail pane has had this button all
   // along; needing to go and find the clip there first was the only reason to leave the
@@ -4443,6 +4490,13 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
                                    keepKey = "delMedia_bubbleOnly" }) {
   if (!ids.length) return confirm(t(fallbackKey)) ? "bubble" : "cancel";
 
+  // A chat's own files (📎) are in no gallery, so "delete the file too" means nothing for
+  // them: removing the last bubble that shows one deletes it (removeMediaRefs). When the
+  // slot holds nothing else, the dialog says THAT instead of offering the gallery choice.
+  const owners = await Promise.all(ids.map((id) => galleryEntryCached(id).then((e) => !!e?.ownerTab, () => false)));
+  const nOwned = owners.filter(Boolean).length;
+  const allOwned = nOwned === ids.length;
+
   // Refs for every id behind this slot, merged. The bubble the × belongs to is not
   // "someone else" — drop it, or every file would report a reference of its own.
   const live = new Map();
@@ -4458,6 +4512,9 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
   }
   const others = [...live.values()];
   const arch = [...archived.values()];
+  const total = others.length + arch.length;
+  // All the chat's own, shown nowhere else: removing it IS deleting it — one red button.
+  const ownedGone = allOwned && !total;
 
   return new Promise((resolve) => {
     const backdrop = document.createElement("div");
@@ -4472,8 +4529,8 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
       <div class="mediaDeleteBody"></div>
       <div class="mediaDeleteActions">
         <button type="button" class="secondary mediaDeleteCancel">${escapeHtml(t("delMedia_cancel"))}</button>
-        <button type="button" class="primary mediaDeleteBubble">${escapeHtml(t(keepKey))}</button>
-        <button type="button" class="danger mediaDeleteBoth">${escapeHtml(t("delMedia_alsoGallery"))}</button>
+        <button type="button" class="${ownedGone ? "danger" : "primary"} mediaDeleteBubble">${escapeHtml(ownedGone ? t("own_delBtn") : t(keepKey))}</button>
+        ${allOwned ? "" : `<button type="button" class="danger mediaDeleteBoth">${escapeHtml(t("delMedia_alsoGallery"))}</button>`}
       </div>`;
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
@@ -4486,7 +4543,7 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
       body.appendChild(p);
       return p;
     };
-    line("mediaDeleteLead", t(leadKey));
+    line("mediaDeleteLead", allOwned ? t("own_delLead") : t(leadKey));
     const names = document.createElement("ul");
     names.className = "mediaDeleteFiles";
     // A whole bubble can carry a dozen files; the list is here to make the delete
@@ -4504,9 +4561,9 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
     }
     body.appendChild(names);
 
-    const total = others.length + arch.length;
     if (!total) {
       line("mediaDeleteRefs", t("delMedia_onlyHere"));
+      if (ownedGone) line("mediaDeleteWarn", t("own_delGone"));
     } else {
       line("mediaDeleteRefs", t("delMedia_alsoUsed", { n: total }));
       const ul = document.createElement("ul");
@@ -4530,8 +4587,11 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
         ul.appendChild(li);
       }
       body.appendChild(ul);
-      line("mediaDeleteWarn", t("delMedia_warn"));
+      line(allOwned ? "mediaDeleteRefs" : "mediaDeleteWarn", allOwned ? t("own_delKept") : t("delMedia_warn"));
     }
+    // Some of a mixed bubble's files are the chat's own: they follow the rule above, not
+    // the choice below.
+    if (nOwned && !allOwned) line("mediaDeleteRefs", t("own_delMixed", { n: nOwned }));
 
     const done = (answer) => {
       document.removeEventListener("keydown", onKey);
@@ -4542,11 +4602,26 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
     modal.querySelector(".scanModalClose").addEventListener("click", () => done("cancel"));
     modal.querySelector(".mediaDeleteCancel").addEventListener("click", () => done("cancel"));
     modal.querySelector(".mediaDeleteBubble").addEventListener("click", () => done("bubble"));
-    modal.querySelector(".mediaDeleteBoth").addEventListener("click", () => done("gallery"));
+    modal.querySelector(".mediaDeleteBoth")?.addEventListener("click", () => done("gallery"));
     backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) done("cancel"); });
     document.addEventListener("keydown", onKey);
     modal.querySelector(".mediaDeleteBubble").focus();
   });
+}
+
+// What the dialog's answer does, in the one order that is safe: the gallery files first
+// when that was the answer (if that fails, the references are still there to try again
+// from), then the bubble's references (`drop`), then the chat's own files that nothing
+// shows any more. "Delete the file too" is about gallery files — a chat's own file that
+// another bubble still shows is never taken by it. `also`: more ids to let go of than the
+// dialog asked about (a user bubble's attachments, which it never offers to delete).
+async function removeMediaRefs(answer, ids, drop, also = ids) {
+  if (answer === "cancel") return;
+  const owned = [];
+  for (const id of new Set([...ids, ...also])) if ((await galleryEntryCached(id))?.ownerTab) owned.push(id);
+  if (answer === "gallery") await deleteGalleryFiles(ids.filter((id) => !owned.includes(id)));
+  drop();
+  if (owned.length) await releaseChatMedia(owned, getActiveTab()?.id);
 }
 
 // A pinned bubble's pictures and clips are part of what is pinned. The buttons that
@@ -4569,11 +4644,9 @@ function makeImageDeleteButton(msgIndex, imgIdx) {
     const msg = getActiveTab()?.messages?.[msgIndex];
     const ids = slotGalleryIds(msg, imgIdx, "image");
     const answer = await confirmMediaDelete({ ids, msg, fallbackKey: "chat_confirmDelImg" });
-    if (answer === "cancel") return;
-    // File first, bubble second: if the delete fails, the reference is still there to
-    // try again from, rather than a bubble emptied of a file that never went away.
-    if (answer === "gallery") await deleteGalleryFiles(ids);
-    deleteMessageImage(msgIndex, imgIdx);
+    // File first, bubble second (removeMediaRefs): if the delete fails, the reference is
+    // still there to try again from, rather than a bubble emptied of a file that never went away.
+    await removeMediaRefs(answer, ids, () => deleteMessageImage(msgIndex, imgIdx));
   });
   return btn;
 }
@@ -5358,14 +5431,15 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         const tab = getActiveTab();
         const msg = tab?.messages?.[index];
         if (!msg || tab.locked || msg.locked) return;   // pinned/locked: no dialog for a no-op
-        const ids = msg.role === "user" ? [] : messageGalleryIds(msg);
+        const all = messageGalleryIds(msg);
+        const ids = msg.role === "user" ? [] : all;
         const answer = await confirmMediaDelete({
           ids, msg, fallbackKey: "delMsg_confirm",
           titleKey: "delMsg_title", leadKey: "delMedia_inGalleryMsg", keepKey: "delMedia_msgOnly",
         });
-        if (answer === "cancel") return;
-        if (answer === "gallery") await deleteGalleryFiles(ids);
-        deleteChatMessage(index);
+        // A user bubble's attachments are never offered for deletion — but one that is the
+        // chat's own and shown nowhere else goes with the bubble, like any of its own files.
+        await removeMediaRefs(answer, ids, () => deleteChatMessage(index), all);
       });
       rightActions.appendChild(deleteButton);
     }
@@ -5584,7 +5658,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         // with a document gets 📥 in that corner instead: file this one, then judge it.
         if (role === "assistant") {
           const rateId = mediaRateId(_libMsg, i, "image");
-          if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "image"));
+          if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "image", { live: Number.isInteger(index) }));
           else {
             const fileBtn = makeFileIntoGalleryButton(index, i, "image");
             if (fileBtn) wrapper.appendChild(fileBtn);
@@ -5795,9 +5869,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
           const msg = getActiveTab()?.messages?.[index];
           const ids = slotGalleryIds(msg, vi, "video");
           const answer = await confirmMediaDelete({ ids, msg, fallbackKey: "confirm_deleteVideo" });
-          if (answer === "cancel") return;
-          if (answer === "gallery") await deleteGalleryFiles(ids);
-          deleteMessageVideo(index, vi);
+          await removeMediaRefs(answer, ids, () => deleteMessageVideo(index, vi));
         });
         wrapper.appendChild(del);
       }
@@ -5805,7 +5877,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
       // 📥 included for a clip that is not in the gallery.
       if (role === "assistant") {
         const rateId = mediaRateId(_libMsg, vi, "video");
-        if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "video"));
+        if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "video", { live: Number.isInteger(index) }));
         else {
           const fileBtn = makeFileIntoGalleryButton(index, vi, "video");
           if (fileBtn) wrapper.appendChild(fileBtn);

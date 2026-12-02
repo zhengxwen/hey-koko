@@ -3514,9 +3514,32 @@ button.secondary:disabled {
   top: 6px;
   left: 90px;
 }
+/* 📎 "this chat's own": beside 🎨 (pictures) / right of ✂️ (clips) while the file is in
+   the gallery. Once the chat owns it there is no gallery tile for 🎨 to show, so 🎨 goes
+   and 📎 takes its corner, lit and always visible — like a score, it is information. */
+.mediaOwnBtn {
+  position: absolute;
+  top: 6px;
+  left: 34px;
+}
+.videoWrapper .mediaOwnBtn {
+  left: 118px;
+}
+.mediaOwnBtn.isOn {
+  left: 6px;
+}
+.videoWrapper .mediaOwnBtn.isOn {
+  left: 62px;
+}
+/* display:grid below would beat [hidden] (the recurring trap) — say it outright. */
+.mediaGalleryBtn[hidden],
+.mediaOwnBtn[hidden] {
+  display: none;
+}
 .mediaRateBtn,
 .mediaGalleryBtn,
 .mediaFileBtn,
+.mediaOwnBtn,
 .mediaCutBtn {
   z-index: 2;
   height: 22px;
@@ -3544,8 +3567,20 @@ button.secondary:disabled {
 .videoWrapper:hover .mediaGalleryBtn,
 .videoWrapper:hover .mediaFileBtn,
 .videoWrapper:hover .mediaCutBtn,
+.imageWrapper:hover .mediaOwnBtn,
+.videoWrapper:hover .mediaOwnBtn,
+.mediaOwnBtn.isOn,
 .mediaRateBtn.isRated {
   opacity: 1;
+}
+/* A light chip with a blue ring, not a blue fill: the 📎 glyph is grey metal and all but
+   disappears on a saturated background. */
+.mediaOwnBtn.isOn {
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 0 0 2px rgba(52, 112, 196, 0.95);
+}
+.mediaOwnBtn.isStatic {
+  cursor: default;
 }
 .mediaRateBtn.isRated {
   background: rgba(240, 164, 23, 0.92);
@@ -3555,6 +3590,7 @@ button.secondary:disabled {
 .mediaRateBtn:hover,
 .mediaGalleryBtn:hover,
 .mediaFileBtn:hover,
+.mediaOwnBtn:not(.isStatic):hover,
 .mediaCutBtn:hover {
   background: var(--accent);
   color: #fff;
@@ -9670,6 +9706,7 @@ body.isResizingComposer {
 [data-mode="dark"] .videoVolume,
 [data-mode="dark"] .audioDownloadBtn,
 [data-mode="dark"] .mediaGalleryBtn,
+[data-mode="dark"] .mediaOwnBtn,
 [data-mode="dark"] .mediaCutBtn,
 [data-mode="dark"] .mediaFileBtn,
 [data-mode="dark"] .mediaRateBtn:not(.isRated),
@@ -9785,6 +9822,8 @@ body.isResizingComposer {
   .videoWrapper .mediaRateBtn,
   .videoWrapper .mediaGalleryBtn,
   .videoWrapper .mediaFileBtn,
+  .imageWrapper .mediaOwnBtn,
+  .videoWrapper .mediaOwnBtn,
   .videoWrapper .mediaCutBtn { opacity: 1; }
   .previewThumb .previewThumbRemove { opacity: 1; }
   #archivePreviewTitle .archiveRetitleBtn { opacity: 1; }

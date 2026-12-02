@@ -102,6 +102,11 @@ export function setRenderChat(fn) { _renderChat = fn; }
 
 let _renderAttachments = null;
 export function setRenderAttachments(fn) { _renderAttachments = fn; }
+
+// Extra words for the close-chat question: what closing deletes along with the chat (its
+// own pictures and clips, gallery.js). Async — the answer is on the server. Set by gallery.js.
+let _closeTabNote = null;
+export function setCloseTabNote(fn) { _closeTabNote = fn; }
 // Repaint the composer's attachment previews from the current state. Exposed for the
 // paths that RESTORE staged media after main.js's send handler has already cleared it
 // (e.g. /skill hands the pictures to the conversation but keeps them staged for the
@@ -354,11 +359,13 @@ function closeTab(tabId) {
   if (index < 0) return;
   if (state.tabs[index].locked) return;
   const wasVault = !!state.tabs[index].vault;
-  state.tabs.splice(index, 1);
+  const [closing] = state.tabs.splice(index, 1);
   tabAttachments.delete(tabId);
   // The chat's own sticky notes (IndexedDB) go with it — sticky.js listens; an encrypted
   // chat's sealed copy too — vault.js listens.
-  window.dispatchEvent(new CustomEvent("hk-tab-closed", { detail: { tabId, vault: wasVault } }));
+  // `tab` rides along for whoever still has to read it: gallery.js lets go of the files
+  // its bubbles showed.
+  window.dispatchEvent(new CustomEvent("hk-tab-closed", { detail: { tabId, vault: wasVault, tab: closing } }));
   if (state.activeTabId === tabId) {
     state.activeTabId = state.tabs[Math.max(0, index - 1)].id;
     // The closed tab's attachments were live in the global state — swap in the
@@ -724,16 +731,19 @@ export function renderTabs() {
       if (tab.locked || state.tabs.length <= 1) {
         closeButton.disabled = true;
       } else {
-        closeButton.addEventListener("click", (event) => {
+        closeButton.addEventListener("click", async (event) => {
           event.stopPropagation();
           // Closing deletes the sealed copy too, which needs the unlock — ask for it first.
           if (sealed) { window.dispatchEvent(new CustomEvent("hk-vault-unlock-request")); return; }
+          // Said in the question, not after: the chat's own files go with it.
+          let note = "";
+          try { note = _closeTabNote ? await _closeTabNote(tab) : ""; } catch { note = ""; }
           const nActive = tabActiveJobCount(tab.id);
           if (nActive > 0) {
-            if (!confirm(t("bg_closeActiveJobs", { n: nActive }))) return;
+            if (!confirm(t("bg_closeActiveJobs", { n: nActive }) + note)) return;
             cancelTabJobs(tab.id);
             closeTab(tab.id);
-          } else if (confirm(t("confirm_closeTab", { title: tab.title }))) {
+          } else if (confirm(t("confirm_closeTab", { title: tab.title }) + note)) {
             closeTab(tab.id);
           }
         });

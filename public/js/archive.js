@@ -213,7 +213,10 @@ export function initArchive() {
       if (!lastTab) {
         closeTab(tab.id);
       } else {
+        const gone = tab.messages;
         tab.messages = [];
+        // The chat's own files it no longer shows (the archive keeps the ones it does).
+        import("./gallery.js").then((g) => g.releaseTabMedia(tab.id, gone)).catch(() => {});
         tab.title = `${t("tab_newChat")} 1`;
         tab.tags = [];
         delete tab.sourceArchive;   // emptied tab is no longer that archive
