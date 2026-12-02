@@ -2985,6 +2985,12 @@ button.secondary:disabled {
   font-weight: 750;
 }
 
+/* More Options → "Show translate buttons", off by default (settings.js
+   applyTranslateBtnsVisibility). */
+body:not(.showTranslateBtns) .messageAction.translateMessage {
+  display: none;
+}
+
 .stopTranslateBtn {
   background: var(--rose);
   color: #fff;

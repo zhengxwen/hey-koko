@@ -168,6 +168,7 @@ export function saveCurrentSettings() {
       sendTime: dom.sendTimeToggle?.checked ?? true,
       tools: dom.toolsToggle?.checked || false,
       recordStats: dom.recordStatsToggle?.checked ?? true,
+      showTranslateBtns: dom.showTranslateBtnsToggle?.checked || false,
       disabledTools: state.disabledTools || [],
       numCtx: dom.numCtxSelect?.value || "32768",
       llmMaxImages: dom.llmMaxImages?.value || "",
@@ -355,6 +356,12 @@ export function saveChat() {
   saveTabs();
 }
 
+// The En / Ch buttons on every bubble are hidden by CSS unless body carries
+// .showTranslateBtns — toggling needs no re-render of the chat.
+export function applyTranslateBtnsVisibility() {
+  document.body.classList.toggle("showTranslateBtns", !!dom.showTranslateBtnsToggle?.checked);
+}
+
 export function loadSavedSettings() {
   const savedSettings = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
   if (savedSettings.model) dom.modelSelect.value = savedSettings.model;
@@ -523,6 +530,9 @@ export function loadSavedSettings() {
   // Defaults ON: the badge was there before the switch existed, and a fresh install
   // showing nothing would look like the feature is broken.
   if (dom.recordStatsToggle) dom.recordStatsToggle.checked = savedSettings.recordStats !== undefined ? !!savedSettings.recordStats : true;
+  // The bubble's En / Ch translate buttons default to hidden — absent means off.
+  if (dom.showTranslateBtnsToggle) dom.showTranslateBtnsToggle.checked = !!savedSettings.showTranslateBtns;
+  applyTranslateBtnsVisibility();
   // Per-tool opt-outs (tools dialog). Profiles saved before the dialog only had the
   // library / co-browsing sub-toggles — carry an explicit off-choice over.
   // The co-browsing tools were once named list_browser_tabs / read_browser_page.

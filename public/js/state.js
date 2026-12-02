@@ -236,6 +236,7 @@ export const dom = {
   sendTimeToggle: document.querySelector("#sendTime"),
   toolsToggle: document.querySelector("#toolsToggle"),
   recordStatsToggle: document.querySelector("#recordStatsToggle"),
+  showTranslateBtnsToggle: document.querySelector("#showTranslateBtns"),
   toolsConfigBtn: document.querySelector("#toolsConfigBtn"),
   numCtxSelect: document.querySelector("#numCtxSelect"),
   numCtxDisplay: document.querySelector("#numCtxDisplay"),

@@ -10,7 +10,7 @@ import { markdownToHtml } from './markdown.js';
 import { initTheme } from './theme.js';
 import { initAvatar, updateCloudBadge, relocalizeAvatarPicker } from './avatar.js';
 import { pauseOrStopSpeech, populateVoiceList } from './speech.js';
-import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
+import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, applyTranslateBtnsVisibility, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
 import { parseDocCommand, handleDocCommand, setOfficeDocDeps, isOfficeFile } from './office-doc.js';
 import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState, isSealedTab } from './tabs.js';
 import { initVault, setVaultDeps, openUnlockDialog, relocalizeVault, isSealedMediaUrl } from './vault.js';   // encryption.md: encrypted chats
@@ -248,6 +248,9 @@ if (dom.toolsToggle) dom.toolsToggle.addEventListener("change", () => { saveCurr
 // figures keep showing them, because the measurement cannot be taken again and hiding
 // it would look like the data was lost.
 if (dom.recordStatsToggle) dom.recordStatsToggle.addEventListener("change", saveCurrentSettings);
+if (dom.showTranslateBtnsToggle) {
+  dom.showTranslateBtnsToggle.addEventListener("change", () => { applyTranslateBtnsVisibility(); saveCurrentSettings(); });
+}
 // Per-tool choices live in their own dialog; the button shows the enabled count.
 if (dom.toolsConfigBtn) {
   dom.toolsConfigBtn.addEventListener("click", openToolsDialog);

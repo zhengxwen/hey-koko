@@ -1009,6 +1009,7 @@ const UI = {
     perf_srcWhole: "This turn was not streamed (in tool mode this backend returns the answer in one piece), so prefill and decode cannot be separated — the rate covers reading the prompt as well.",
     perf_modelTip: "Written by ${model}",
     label_recordStats: "Record reply speed and model",
+    label_showTranslateBtns: "Show translate buttons (En / Ch) on messages",
     // Theme color titles
     theme_teal: "Fresh Natural",
     theme_sakura: "Cherry Blossom",
@@ -3147,6 +3148,7 @@ const UI = {
     perf_srcWhole: "这一轮不是流式的（工具模式下该后端一次性返回整个答案），预填充和解码无法分开——这个速率把读提示词的时间也算在内。",
     perf_modelTip: "由 ${model} 生成",
     label_recordStats: "记录回复速度和模型名",
+    label_showTranslateBtns: "在对话气泡上显示翻译按钮（英 / 中）",
     theme_teal: "清新自然",
     theme_sakura: "樱花甜美",
     theme_ocean: "深海冷静",
@@ -5276,6 +5278,7 @@ const UI = {
     perf_srcWhole: "這一輪不是串流的（工具模式下該後端一次性返回整個答案），預填充和解碼無法分開——這個速率把讀提示詞的時間也算在內。",
     perf_modelTip: "由 ${model} 生成",
     label_recordStats: "記錄回覆速度和模型名",
+    label_showTranslateBtns: "在對話氣泡上顯示翻譯按鈕（英 / 中）",
     theme_teal: "清新自然",
     theme_sakura: "櫻花甜美",
     theme_ocean: "深海冷靜",
@@ -7360,6 +7363,7 @@ const BINDINGS = [
   { sel: "#toolsLabel", key: "label_tools" },
   { sel: "#toolsHint", key: "label_toolsHint" },
   { sel: "#recordStatsLabel", key: "label_recordStats" },
+  { sel: "#showTranslateBtnsLabel", key: "label_showTranslateBtns" },
   // Theme dots
   { sel: '.themeColorDot[data-theme="teal"]', key: "theme_teal", attr: "title" },
   { sel: '.themeColorDot[data-theme="sakura"]', key: "theme_sakura", attr: "title" },
