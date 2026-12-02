@@ -3051,6 +3051,42 @@ function runToolWithTimeout(name, args, ms = 25000) {
   ]).catch((e) => `Tool "${name}" failed: ${e && e.message ? e.message : e}`);
 }
 
+// The loop's last turn goes out WITHOUT tools (round cap hit, or the model only repeated
+// calls it already made). Sending the tool rounds as-is there backfires: the chat
+// template renders each past call in the model's own call syntax (DeepSeek's
+// `<｜DSML｜ calls>` blocks, <tool_call> for others), the model writes one more of those,
+// and a server that was offered no tools has nothing to parse it with, so it arrives as
+// plain text and lands in the bubble verbatim. Seen with DeepSeek-V4.1 on a self-hosted
+// endpoint: every forced turn after five rounds came back as a raw DSML block, and none
+// did once the rounds were folded into ordinary text like this. Keeping `tools` and
+// sending tool_choice "none" did not help.
+// Each round becomes an assistant line naming the calls plus a user message carrying the
+// results, so roles still alternate (Claude requires that) and the request ends on a
+// user turn that says to answer now.
+function foldToolRounds(messages) {
+  const out = [];
+  let folded = false;
+  for (const m of messages) {
+    if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      folded = true;
+      const calls = m.tool_calls.map((c) => {
+        const a = c.function?.arguments;
+        return `${c.function?.name || "?"}(${typeof a === "string" ? a : JSON.stringify(a || {})})`;
+      });
+      out.push({ role: "assistant", content: [m.content, getPrompt("toolsFoldCalls", calls)].filter(Boolean).join("\n\n") });
+      out.push({ role: "user", content: getPrompt("toolsFoldResults") });
+    } else if (m.role === "tool") {
+      const last = out[out.length - 1];
+      if (last?.role === "user") last.content += `\n\n[${m.tool_name || "tool"}]\n${m.content}`;
+    } else {
+      out.push(m);
+    }
+  }
+  const last = out[out.length - 1];
+  if (folded && last?.role === "user") last.content += `\n\n${getPrompt("toolsFoldFinal")}`;
+  return out;
+}
+
 // Agentic reply: model can call tools (datetime/calculate/web_search/recall_memory)
 // in a loop. Uses stream:false (local models call tools more reliably non-streamed),
 // so the final answer renders at once after a "using tools" indicator.
@@ -3123,7 +3159,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
       signal: abortController.signal,
       body: JSON.stringify({
         model: dom.modelSelect.value,
-        messages,
+        messages: useTools ? messages : foldToolRounds(messages),
         ...(useTools ? { tools: activeToolSchemas() } : {}),
         showThinking,                                    // display only — see thinkOff()
         ...(thinkOff() ? { think: false } : {}),
