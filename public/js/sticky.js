@@ -19,6 +19,7 @@ import * as local from './sticky-local.js';
 import {
   parseStickyText, opsOf, outsideText, parseEdits, applyEditGroup, isPlaceholderBody,
   compactForStorage, streamDisplay, claimsChange, diffStats, hasStickyTags, lineDiff, estimateTokens,
+  normalizeDsmlSticky,
 } from './sticky-protocol.js';
 
 // id -> { id, title, rev, content, aiWritable, deleted, updatedAt, lastActor, lastModel, revs }
@@ -364,7 +365,8 @@ const firstHeading = (s) => (String(s).match(/^\s*#{1,6}\s+(.+)$/m)?.[1] || "").
 export async function applyStickyReply(tabOrId, raw, ctx = {}) {
   endStickyLive();
   const tab = tabOf(tabOrId);
-  const text = String(raw || "");
+  // DeepSeek writes the tags as its own tool calls when tools are on — read those too.
+  const text = normalizeDsmlSticky(String(raw || ""));
   const segs = parseStickyText(text);
   const ops = opsOf(segs);
   if (!ops.length) {

@@ -56,12 +56,102 @@ export function parseStickyText(text) {
       pos = src.length;
       break;
     }
-    segs.push({ kind: "op", tag, attrs, openTag: m[0], body: trimBody(src.slice(open.lastIndex, cm.index)), raw: src.slice(m.index, cm.index + cm[0].length) });
+    const body = trimBody(src.slice(open.lastIndex, cm.index));
+    // The id as a child element instead of an attribute — `<sticky-edit">\n<id>l1a2b3c4</id>`
+    // (DeepSeek-V4.1, the second edit of a reply that began in its tool-call syntax).
+    // Taken as the id, and the op stored in the regular form so the history shows that.
+    const idEl = !attrs.id && tag !== "sticky-new" && tag !== "sticky-note" ? body.match(/^\s*<id>\s*([\w-]+)\s*<\/id>[ \t]*\r?\n?/) : null;
+    if (idEl) {
+      const fixed = body.slice(idEl[0].length), openTag = `<${tag} id="${idEl[1]}">`;
+      segs.push({ kind: "op", tag, attrs: { ...attrs, id: idEl[1] }, openTag, body: fixed, raw: `${openTag}\n${fixed}\n</${tag}>` });
+    } else {
+      segs.push({ kind: "op", tag, attrs, openTag: m[0], body, raw: src.slice(m.index, cm.index + cm[0].length) });
+    }
     pos = cm.index + cm[0].length;
     open.lastIndex = pos;
   }
   if (pos < src.length) segs.push({ kind: "text", text: src.slice(pos) });
   return segs;
+}
+
+// ── DeepSeek's tool-call syntax ─────────────────────────────────────────────────
+// With tools offered, DeepSeek-V4.1 writes note edits as ITS OWN tool calls (DSML), and
+// usually slides back into our tags half way through:
+//   <｜DSML｜ calls>
+//   <｜DSML｜ invoke name="sticky-edit">
+//   <｜DSML｜ parameter name="id" string="true">l1a2b3c4</｜DSML｜ parameter>
+//   <｜DSML｜ parameter name="find" string="true">--second 10s</find>
+//   <replace>--second 8s</replace>
+//   </sticky-edit>
+// Measured on a self-hosted V4.1: 5 of 6 edits came out like this with tools on, none of
+// 4 with tools off, and the server hands them over as plain text (sticky-edit is not a
+// tool it was offered), so nothing applied and the bubble showed the markup. The rule
+// "tags are not a tool call" did not stop it. Each sticky invoke is rewritten here into
+// the tag it means, so it applies (or fails with a receipt) like any other op. Parser
+// tolerance only: the notes still have no tool-call path. Other DSML is left alone.
+const DSML = "[｜|]\\s*DSML\\s*[｜|]\\s*";
+const DSML_INVOKE = new RegExp(`<\\s*${DSML}invoke\\s+name\\s*=\\s*"sticky[-_](edit|write|new)"\\s*>`, "g");
+const DSML_INVOKE_END = new RegExp(`</\\s*${DSML}invoke\\s*>|</\\s*sticky[-_](?:edit|write|new)\\s*>|<\\s*${DSML}invoke\\b|</\\s*${DSML}calls\\s*>`, "g");
+const DSML_FIELD = new RegExp(
+  `<\\s*(?:${DSML})?parameter\\s+name\\s*=\\s*"([\\w-]+)"[^>]*>` +            // a parameter opens
+  `|<(find|replace|content|body|title)\\s*>` +                                  // one of our fields opens
+  `|</\\s*(?:${DSML})?parameter\\s*>|</\\s*(?:find|replace|content|body|title)\\s*>`, "g");  // either closes
+const DSML_CALLS_OPEN_BEFORE = new RegExp(`<\\s*${DSML}calls\\s*>\\s*$`);
+const DSML_LEFTOVER_AFTER = new RegExp(`^(?:\\s*</\\s*(?:${DSML}(?:parameter|invoke|calls)|sticky[-_](?:edit|write|new))\\s*>)+`);
+
+function dsmlInvokeToTag(kind, inner) {
+  const fields = [];
+  let cur = null, loose = "", pos = 0, m;
+  DSML_FIELD.lastIndex = 0;
+  while ((m = DSML_FIELD.exec(inner))) {
+    const text = inner.slice(pos, m.index);
+    if (cur) cur.value += text; else loose += text;
+    pos = DSML_FIELD.lastIndex;
+    if (m[1] || m[2]) { if (cur) fields.push(cur); cur = { name: (m[1] || m[2]).toLowerCase(), value: "" }; }
+    else if (cur) { fields.push(cur); cur = null; }
+  }
+  const rest = inner.slice(pos);
+  if (cur) { cur.value += rest; fields.push(cur); } else loose += rest;
+  const get = (n) => fields.find((f) => f.name === n)?.value;
+  const attr = (s) => String(s || "").replace(/"/g, "'").trim();
+  const id = attr(get("id"));
+  const idAttr = id ? ` id="${id}"` : "";
+  if (kind === "edit") {
+    const finds = fields.filter((f) => f.name === "find"), reps = fields.filter((f) => f.name === "replace");
+    const pairs = finds.slice(0, reps.length).map((f, i) => `<find>${f.value}</find>\n<replace>${reps[i].value}</replace>`);
+    return `<sticky-edit${idAttr}>\n${pairs.join("\n")}\n</sticky-edit>`;
+  }
+  // A text parameter is taken as written; text loose between the tags loses the blank
+  // lines around it (the invoke's own line breaks).
+  const param = get("content") ?? get("body") ?? get("text");
+  const body = param !== undefined ? trimBody(param) : loose.replace(/^\s*\n/, "").replace(/\n\s*$/, "");
+  const text = body.trim() ? body : "";
+  return kind === "new"
+    ? `<sticky-new title="${attr(get("title"))}">\n${text}\n</sticky-new>`
+    : `<sticky-write${idAttr}>\n${text}\n</sticky-write>`;
+}
+
+export function normalizeDsmlSticky(text) {
+  const src = String(text ?? "");
+  if (!/DSML/.test(src)) return src;
+  let out = "", pos = 0, m;
+  DSML_INVOKE.lastIndex = 0;
+  while ((m = DSML_INVOKE.exec(src))) {
+    let before = src.slice(pos, m.index);
+    before = before.replace(DSML_CALLS_OPEN_BEFORE, "");
+    DSML_INVOKE_END.lastIndex = DSML_INVOKE.lastIndex;
+    const e = DSML_INVOKE_END.exec(src);
+    const innerEnd = e ? e.index : src.length;
+    // Stop AT the next invoke (it is the next call), past any closer.
+    let after = !e ? src.length : e[0].startsWith("</") ? innerEnd + e[0].length : innerEnd;
+    const lead = DSML_LEFTOVER_AFTER.exec(src.slice(after));
+    if (lead) after += lead[0].length;
+    const tag = dsmlInvokeToTag(m[1], src.slice(DSML_INVOKE.lastIndex, innerEnd));
+    out += before + (before && !/\n\s*$/.test(before) ? "\n" : "") + tag;
+    pos = after;
+    DSML_INVOKE.lastIndex = after;
+  }
+  return pos ? out + src.slice(pos) : src;
 }
 
 // The ops a reply carries (sticky-note is display only, never an op).
