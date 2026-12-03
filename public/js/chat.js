@@ -3088,8 +3088,8 @@ function foldToolRounds(messages) {
 }
 
 // Agentic reply: model can call tools (datetime/calculate/web_search/recall_memory)
-// in a loop. Uses stream:false (local models call tools more reliably non-streamed),
-// so the final answer renders at once after a "using tools" indicator.
+// in a loop. Each turn streams (see runAgentTurn), with a "using tools" indicator
+// between turns.
 export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, contextEndIndex = -1) {
   const tab = getTab(tabId);
   if (!tab || tab.locked) return;
@@ -3146,12 +3146,13 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
   const replyModel = dom.modelSelect.value;
 
   // Run one agent turn and return an Ollama-shaped message {content, thinking,
-  // tool_calls}. LOCAL Ollama streams (stream:true) so text + thinking appear
-  // live (char-by-char) even in tool mode, while tool_calls are still collected
-  // to drive the loop. CLOUD models keep stream:false — the Claude/OpenAI proxies
-  // deliver tool-turns non-streaming by design (see server backends).
+  // tool_calls}. Every turn asks to stream, so text + thinking appear live
+  // (char-by-char) even in tool mode, while tool_calls are still collected to
+  // drive the loop — Ollama and the OpenAI-shaped backends (cloud APIs, and
+  // llama.cpp/vLLM on your own machines) both stream tool turns. The Claude proxy
+  // answers a turn that offers tools in one piece (it must hand back the raw
+  // thinking blocks), so the reply's Content-Type decides how to read it.
   async function runAgentTurn(useTools) {
-    const isCloud = isCloudModel();
     notePerfTurn(perf);
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -3164,15 +3165,15 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
         showThinking,                                    // display only — see thinkOff()
         ...(thinkOff() ? { think: false } : {}),
         ...(thinkEffort() ? { thinkEffort: thinkEffort() } : {}),
-        stream: !isCloud,
+        stream: true,
         options: { temperature: 0.7, num_ctx: getNumCtx() },
         timeout: getLlmTimeout(),
       }),
     });
     if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(cleanErrorMessage(d.error) || t("chat_requestFailed")); }
-    if (isCloud) {
-      // A cloud tool-turn comes back whole: the counts are usable, a prefill/decode
-      // split is not, and replyPerf drops the badge rather than invent one.
+    if (/^application\/json/i.test(res.headers.get("content-type") || "")) {
+      // A tool-turn that came back whole (Claude): the counts are usable, a
+      // prefill/decode split is not, and replyPerf drops the badge rather than invent one.
       const whole = await res.json();
       notePerfLine(perf, whole);
       notePerfWhole(perf);
@@ -3183,7 +3184,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
     const reader = res.body.getReader();
     cancelReaderOnAbort(reader, abortController.signal);   // WebKit: unblock a hung read() on Stop
     const decoder = new TextDecoder();
-    let buffer = "", content = "", thinking = "", toolCalls = [];
+    let buffer = "", content = "", thinking = "", toolCalls = [], streamError = "";
     let live = null;   // { md, thinkEl } — built lazily on the first token
     const buildLive = () => {
       if (live || state.activeTabId !== tabId || !pending) return;
@@ -3208,6 +3209,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
       if (!line.trim()) return;
       let data; try { data = JSON.parse(line); } catch { return; }
       notePerfLine(perf, data);
+      if (data.error) streamError = String(data.error);   // a backend failing part-way
       const m = data.message || {};
       if (m.thinking || m.content) notePerfChunk(perf);
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) toolCalls.push(...m.tool_calls);
@@ -3241,6 +3243,8 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
     if (buffer.trim()) flush(buffer);
     notePerfEnd(perf);
     cancelStreamRender();
+    // Failed before saying anything: an error bubble, as when the request itself fails.
+    if (streamError && !content.trim() && !toolCalls.length) throw new Error(cleanErrorMessage(streamError) || t("chat_requestFailed"));
     return { content, thinking, tool_calls: toolCalls };
   }
 

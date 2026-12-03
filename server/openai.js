@@ -560,6 +560,17 @@ function extractApiError(text) {
 
 // --- Chat proxy ------------------------------------------------------------
 
+// OpenAI tool_calls -> the Ollama shape the frontend tool loop reads. Arguments arrive
+// as a JSON string; the loop expects an OBJECT (claude.js emits one too).
+function toOllamaToolCalls(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((tc) => tc?.function?.name).map((tc) => {
+    let args = tc.function.arguments;
+    if (typeof args === "string") { try { args = args.trim() ? JSON.parse(args) : {}; } catch { args = {}; } }
+    return { function: { name: tc.function.name, arguments: args || {} } };
+  });
+}
+
 async function proxyChat(res, body) {
   const cfg = resolveProvider(body.model);
   if (!cfg) {
@@ -639,15 +650,8 @@ async function proxyChat(res, body) {
     // renders that field (claude.js does the same).
     const reasoningOut = cm.reasoning_content || cm.reasoning;
     if (body.showThinking && reasoningOut) message.thinking = reasoningOut;
-    if (Array.isArray(cm.tool_calls) && cm.tool_calls.length) {
-      message.tool_calls = cm.tool_calls.map((tc) => {
-        const fn = tc.function || {};
-        let args = fn.arguments;
-        // Ollama's tool loop expects arguments as an OBJECT (claude.js emits one too).
-        if (typeof args === "string") { try { args = JSON.parse(args); } catch { args = {}; } }
-        return { function: { name: fn.name, arguments: args || {} } };
-      });
-    }
+    const toolCalls = toOllamaToolCalls(cm.tool_calls);
+    if (toolCalls.length) message.tool_calls = toolCalls;
     sendJson(res, 200, {
       model: body.model,
       message,
@@ -660,18 +664,26 @@ async function proxyChat(res, body) {
 
   // Streaming: translate OpenAI SSE -> Ollama NDJSON (one {message:{content}}
   // per line, final line carries done + token counts for the context meter).
-  // Only text deltas are surfaced here; tool-calling turns use stream:false
-  // above (the frontend tool loop is non-streaming), matching claude.js.
+  // Tool-calling turns stream too, so thinking and text show up live in tool mode:
+  // the call itself arrives as fragments (delta.tool_calls, keyed by index, the
+  // arguments a JSON string cut into pieces), gathered here and handed over as ONE
+  // Ollama-shaped {message:{tool_calls}} line just before done.
   res.writeHead(200, {
     "Content-Type": "application/x-ndjson; charset=utf-8",
     "Cache-Control": "no-store",
   });
 
   const writeChunk = (obj) => res.write(JSON.stringify(obj) + "\n");
+  const toolParts = [];   // index -> { name, args }
+  const writeToolCalls = (calls) => {
+    if (calls.length) writeChunk({ message: { role: "assistant", content: "", tool_calls: calls }, done: false });
+  };
   const decoder = new TextDecoder();
   let buffer = "";
   let inputTokens = 0;
   let outputTokens = 0;
+  let reasoningTokens = 0;
+  let sawContent = false;
   // Why the provider stopped — only the endings that leave the user short. OpenAI's
   // "length" is the max_tokens OUTPUT cap (an over-long prompt is a 400 up front), so it
   // is passed on as "max_tokens", not as Ollama's context-window "length";
@@ -679,8 +691,46 @@ async function proxyChat(res, body) {
   let doneReason = "";
   const doneLine = () => ({ message: { role: "assistant", content: "" }, done: true, prompt_eval_count: inputTokens, eval_count: outputTokens, ...(doneReason ? { done_reason: doneReason } : {}) });
 
+  // A self-hosted DeepSeek-V4.1 (tensorfold) writes note edits as calls to a tool it was
+  // never offered (sticky-edit, in its DSML call syntax — see sticky-protocol.js). Asked
+  // whole, the server hands that markup back as text; STREAMED, its tool-call parser eats
+  // it and the turn ends with tokens spent and nothing sent: no text, no call. So when a
+  // turn that offered tools streams nothing but thinking although answer tokens were
+  // generated, ask again whole and pass on what that returns. The thinking already went
+  // out; only the answer and any calls are sent.
+  const refetchWhole = async () => {
+    const { stream_options: _drop, ...whole } = payload;
+    const ctl = new AbortController();
+    const timer = body.timeout > 0 ? setTimeout(() => ctl.abort(), Math.min(600, Math.max(60, body.timeout)) * 1000) : null;
+    try {
+      const r = await fetch(`${apiBase(cfg)}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders(cfg) },
+        body: JSON.stringify({ ...whole, stream: false }),
+        signal: ctl.signal,
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const cm = (await r.json()).choices?.[0]?.message || {};
+      if (cm.content) writeChunk({ message: { role: "assistant", content: cm.content }, done: false });
+      writeToolCalls(toOllamaToolCalls(cm.tool_calls));
+      console.log(`[openai] streamed tool turn came back empty (${outputTokens - reasoningTokens} answer tokens unsent) — asked again whole: ${cm.content ? `${cm.content.length} chars of text` : "no text"}`);
+    } catch (e) {
+      console.log(`[openai] streamed tool turn came back empty; asking again whole failed: ${e.message}`);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+  const finishStream = async () => {
+    if (timeoutHandle) clearTimeout(timeoutHandle);
+    const calls = toOllamaToolCalls(toolParts.filter(Boolean).map((p) => ({ function: { name: p.name, arguments: p.args } })));
+    if (tools && !sawContent && !calls.length && !doneReason && outputTokens > reasoningTokens) await refetchWhole();
+    else writeToolCalls(calls);
+    writeChunk(doneLine());
+    res.end();
+  };
+
   try {
-    for await (const chunk of response.body) {
+    read: for await (const chunk of response.body) {
       // fetch() yields Uint8Array chunks — TextDecoder handles multibyte
       // boundaries; chunk.toString("utf8") would NOT decode a Uint8Array.
       buffer += decoder.decode(chunk, { stream: true });
@@ -696,13 +746,8 @@ async function proxyChat(res, body) {
         // upstream socket to close — some providers (notably DeepSeek) send [DONE] but
         // keep the keep-alive connection open, which would otherwise leave `for await`
         // hanging forever, so the client's response never ends and the UI stays stuck
-        // on "sending/receiving". Returning here also cancels the upstream stream.
-        if (dataStr === "[DONE]") {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-          writeChunk(doneLine());
-          res.end();
-          return;
-        }
+        // on "sending/receiving". Leaving the loop also cancels the upstream stream.
+        if (dataStr === "[DONE]") break read;
         let evt;
         try { evt = JSON.parse(dataStr); } catch { continue; }
 
@@ -721,6 +766,7 @@ async function proxyChat(res, body) {
         if (evt.usage) {
           inputTokens = evt.usage.prompt_tokens || inputTokens;
           outputTokens = evt.usage.completion_tokens || outputTokens;
+          reasoningTokens = evt.usage.completion_tokens_details?.reasoning_tokens || reasoningTokens;
         }
         const fr = evt.choices && evt.choices[0] && evt.choices[0].finish_reason;
         if (fr === "length") doneReason = "max_tokens";
@@ -735,14 +781,23 @@ async function proxyChat(res, body) {
             writeChunk({ message: { role: "assistant", content: "", thinking: rc }, done: false });
           }
           if (delta.content) {
+            sawContent = true;
             writeChunk({ message: { role: "assistant", content: delta.content }, done: false });
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            for (const tc of delta.tool_calls) {
+              const i = Number.isInteger(tc.index) ? tc.index : 0;
+              const part = toolParts[i] || (toolParts[i] = { name: "", args: "" });
+              if (tc.function?.name && !part.name) part.name = tc.function.name;   // sent whole, once
+              if (typeof tc.function?.arguments === "string") part.args += tc.function.arguments;
+              // Some servers send the arguments as an object in one piece.
+              else if (tc.function?.arguments && typeof tc.function.arguments === "object") part.args = JSON.stringify(tc.function.arguments);
+            }
           }
         }
       }
     }
-    if (timeoutHandle) clearTimeout(timeoutHandle);
-    writeChunk(doneLine());
-    res.end();
+    await finishStream();
   } catch (error) {
     if (timeoutHandle) clearTimeout(timeoutHandle);
     if (!res.writableEnded) {

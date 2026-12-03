@@ -312,7 +312,10 @@ async function proxyChat(res, body) {
 
   const { system, messages } = toAnthropicMessages(body.messages);
   const tools = toAnthropicTools(body.tools);
-  const wantStream = body.stream !== false;
+  // A turn that offers tools always comes back whole, whatever the caller asked: the
+  // streaming path below carries text and thinking only, and the tool loop needs the
+  // raw thinking blocks to echo back. The caller tells the two apart by Content-Type.
+  const wantStream = body.stream !== false && !tools;
   // Adaptive thinking is ALWAYS on. Rationale: Opus 4.8 with thinking OFF tends to
   // leak analytical reasoning into the visible reply, which reads cold and verbose
   // for a companion chat — turning it on keeps replies direct and in-character.

@@ -329,6 +329,8 @@ const titleFor = (seg) => (seg.tag === "sticky-new" ? seg.attrs.title : cache.ge
 export const LIVE_EVENT = "hk-sticky-live";
 let liveKey = "";
 export function stickyStreamDisplay(text, labels) {
+  // DeepSeek's own call syntax for a note edit shows as the edit, not as markup.
+  text = normalizeDsmlSticky(text);
   if (!text || !/<s/.test(text)) return text;
   const segs = parseStickyText(text);
   const last = [...segs].reverse().find((sg) => sg.kind === "op" && sg.tag !== "sticky-note");
