@@ -620,6 +620,7 @@ let stripHasMore = false;
 let stripKey = "";              // the filter the loaded pages belong to; a change resets paging
 let stripLoading = false;
 let flashIds = new Set();     // ids to highlight on the next strip render
+let stripSealedHidden = 0;     // encrypted files the strip's query kept back (they start hidden)
 // Dropping a file that is already filed adds nothing, so "nothing happened" is exactly
 // what the screen would otherwise show. These ids get their own highlight — the answer
 // to "did that work?" is the file itself, pointed at.
@@ -834,7 +835,13 @@ async function pinsToShow() {
       if (e && e.path) pinEntries.set(id, e);
     } catch { /* it will simply not be pinned */ }
   }));
-  return missing.map((id) => pinEntries.get(id)).filter(Boolean).sort((a, b) => b.ts - a.ts);
+  // Except an encrypted file that is hidden (they start that way): a render in an
+  // encrypted chat already shows in its bubble, and popping it onto the strip would undo
+  // the very point of hiding it. Shown only when the filter itself lets hidden files in.
+  const showHidden = !!currentFilter().hidden;
+  return missing.map((id) => pinEntries.get(id))
+    .filter((e) => e && (showHidden || !(e.sealed && e.hidden)))
+    .sort((a, b) => b.ts - a.ts);
 }
 
 // Re-read the strip. Keeps whatever depth the user has already scrolled to, so a finished
@@ -870,7 +877,7 @@ async function loadStripPage(f, { reset, limit = STRIP_PAGE } = {}) {
     catch { return; }
     const raw = r.items || [];
     const last = raw[raw.length - 1];
-    if (reset) stripCursor = null;
+    if (reset) { stripCursor = null; stripSealedHidden = r.sealedHidden || 0; }
     if (last) stripCursor = { ts: last.ts, path: last.path };
     const page = applySourceFilter(raw, f.source);
     stripItems = reset ? page : [...stripItems, ...page];
@@ -924,7 +931,9 @@ async function paintStrip() {
     // bar, which is what this used to be, reads as broken in all three.
     const onlyFolder = f.folder && !(f.q || f.type || f.source || f.model || f.rating);
     empty.textContent = onlyFolder ? t("gal_folderEmpty")
-      : filterIsOn(f) ? t("gal_noneMatch") : t("gal_stripEmpty");
+      : filterIsOn(f) ? t("gal_noneMatch")
+      : stripSealedHidden ? t("gal_emptySealedHidden", { n: stripSealedHidden })
+      : t("gal_stripEmpty");
     row.appendChild(empty);
     return;
   }
@@ -1076,7 +1085,7 @@ async function uploadFiles(files, { sealed = false } = {}) {
   const skipped = all.length - list.length;
   const parts = [];
   // "added 0" only when it is the whole story — otherwise the count that matters leads.
-  if (added || !(deduped || skipped || failed.length)) parts.push(t(sealed ? "gal_dropAddedSealed" : "gal_dropAdded", { n: added }));
+  if (added || !(deduped || skipped || failed.length)) parts.push(t(sealed && added ? "gal_dropAddedSealed" : "gal_dropAdded", { n: added }));
   if (deduped) parts.push(t("gal_dropDuplicate", { n: deduped }));
   if (skipped) parts.push(t("gal_dropSkipped", { n: skipped }));
   if (failed.length) parts.push(t("gal_dropFailed", { n: failed.length }));
@@ -2142,7 +2151,10 @@ async function refresh() {
       // "Nothing matches", "this folder is empty", and "nothing exists" are three
       // different things to be told.
       empty.textContent = all.length ? t("gal_noneMatch")
-        : activeFolder ? t("gal_folderEmpty") : t("gal_empty");
+        : activeFolder ? t("gal_folderEmpty")
+        // Not empty, just everything in it encrypted — and encrypted files start hidden.
+        : list.sealedHidden ? t("gal_emptySealedHidden", { n: list.sealedHidden })
+        : t("gal_empty");
       grid.appendChild(empty);
     }
     for (const e of items) grid.appendChild(tileFor(e));
@@ -2191,8 +2203,10 @@ async function refresh() {
       images: stats.images, videos: stats.videos,
       thumbs: fmtSize(stats.thumbBytes),
     }) + (filterIsOn(f) ? ` · ${t("gal_shown", { n: items.length })}` : "")
-      // Encrypted chats' items, counted but not listed while locked.
-      + (list.sealedLocked ? ` · ${t("gal_sealedLocked", { n: list.sealedLocked })}` : "");
+      // Encrypted chats' items, counted but not listed while locked…
+      + (list.sealedLocked ? ` · ${t("gal_sealedLocked", { n: list.sealedLocked })}` : "")
+      // …and, unlocked, kept back because encrypted files start hidden.
+      + (list.sealedHidden ? ` · ${t("gal_sealedHidden", { n: list.sealedHidden })}` : "");
   }
 
   if (selected && !items.some((e) => e.path === selected.path)) { selected = null; }

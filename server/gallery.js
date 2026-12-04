@@ -345,6 +345,10 @@ function describedBy(meta) {
 // finish after the auto-lock). The name is random: nothing about the content, the model
 // or the time is in it. Upload dedup uses a keyed hash, and only while unlocked — a bare
 // sha256 in the ledger would let anyone confirm "this exact picture is in here".
+//
+// Encrypted files start out HIDDEN (🙈): unlocking is for the chat that made them, not
+// a reason for them to turn up on the gallery's grid and filmstrip in front of whoever
+// is looking at the screen. 👁 Unhide puts one back like any hidden file.
 function recordSealed({ kind, mime, buf, meta, source }) {
   const wantDedup = meta.dedup !== undefined ? !!meta.dedup : source === "upload";
   let sealedHash;
@@ -359,7 +363,7 @@ function recordSealed({ kind, mime, buf, meta, source }) {
   const when = meta.ts ? new Date(meta.ts) : new Date();
   const plain = writeSealedItem(buf, {
     ts: when.getTime(), kind: kind || "image", source, mime,
-    ...describedBy(meta),
+    ...describedBy(meta), hidden: true,
   }, extFor(mime, kind), sealedHash);
   return withPlainTwin(plain, buf, source);
 }
@@ -414,10 +418,12 @@ function sealedHashOf(buf) {
 // Callers then repoint the references (rewriteArchiveRefs here, the browser for its
 // tabs) and compact the ledger, which is what takes the plain metadata off disk.
 //
+// The sealed copy starts hidden, as every encrypted file does (see recordSealed).
+//
 // When the same bytes are already sealed (dropped into an encrypted chat earlier), that
-// item is reused rather than doubled. Either way the old id is remembered — inside the
-// sealed metadata — so a reference nobody could repoint (another browser's tabs) still
-// resolves while unlocked.
+// item is reused rather than doubled, hidden or not as the user left it. Either way the
+// old id is remembered — inside the sealed metadata — so a reference nobody could repoint
+// (another browser's tabs) still resolves while unlocked.
 function sealExisting(id) {
   load();
   const cur = entries.get(id);
@@ -434,7 +440,7 @@ function sealExisting(id) {
     to = hit;
     updateEntry(hit, (p) => ({ ...p, formerIds: [...new Set([...(p.formerIds || []), id])] }));
   } else {
-    const fields = { ...cur, formerIds: [id] };
+    const fields = { ...cur, formerIds: [id], hidden: true };
     for (const k of ["path", "bytes", "sealed", "sealedHash", "contentHash", "deduped", "enc"]) delete fields[k];
     const ext = path.extname(abs).slice(1).toLowerCase() || extFor(cur.mime, cur.kind);
     to = writeSealedItem(buf, fields, ext, sealedHash).path;
@@ -524,8 +530,17 @@ function list({ type, model, source, q, rating, hidden, owned, before, beforePat
   // it stops turning up, so "" excludes rather than "does not filter". "include" shows
   // everything, "only" is how you find what you hid in order to unhide it. Applied first
   // so every other facet counts within the visible set.
+  // Encrypted files start hidden, so the default view says how many it is keeping back
+  // (sealedHidden) — otherwise unlocking looks as if it did nothing.
+  let sealedHidden = 0;
   if (hidden === "only") all = all.filter((e) => !!e.hidden);
-  else if (hidden !== "include") all = all.filter((e) => !e.hidden);
+  else if (hidden !== "include") {
+    all = all.filter((e) => {
+      if (!e.hidden) return true;
+      if (e.sealed) sealedHidden++;
+      return false;
+    });
+  }
   if (type) all = all.filter((e) => e.kind === type);
   // Folder facet: undefined = everything, "root" = unfiled, else a fid. An entry whose
   // folder was deleted (dangling fid) reads as root everywhere.
@@ -569,7 +584,7 @@ function list({ type, model, source, q, rating, hidden, owned, before, beforePat
       : all.filter((e) => e.ts < bts);
   }
   const page = all.slice(0, Math.min(500, Math.max(1, Number(limit) || 60)));
-  return { items: page, total: all.length, hasMore: all.length > page.length, sealedLocked };
+  return { items: page, total: all.length, hasMore: all.length > page.length, sealedLocked, sealedHidden };
 }
 
 function stats(canSee = false) {
