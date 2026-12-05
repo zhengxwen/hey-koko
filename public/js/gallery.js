@@ -11,9 +11,11 @@
 // and scripts/migrate-archives.js for archives already on disk.
 
 import { state, openPanelOverlay, closePanelOverlay, isPanelOverlayOpen } from './state.js';
+import { anySealedTab, ensureUnlocked, vaultState } from './vault.js';   // encryption.md
 import { t } from './i18n.js';
-import { galleryIdOf, galleryThumbUrl } from './utils.js';
-import { switchTab } from './tabs.js';
+import { galleryIdOf, galleryThumbUrl, galleryUrl, GALLERY_PREFIX } from './utils.js';
+import { saveTabsNow } from './settings.js';
+import { switchTab, setCloseTabNote } from './tabs.js';
 import { openArchivedChat } from './archive.js';
 import { openVideoEditor } from './video-edit.js';
 import { toggleBgDrawer } from './bg-jobs.js';
@@ -196,6 +198,14 @@ function tileFor(entry) {
     btn.prepend(ph);
   };
   btn.appendChild(img);
+  // An encrypted chat's item (shown only while unlocked): a 🔐 in the top-left corner.
+  if (entry.sealed) {
+    const lock = document.createElement("span");
+    lock.className = "gallerySealedBadge";
+    lock.textContent = "🔐";
+    lock.title = t("gal_sealedTip");
+    btn.appendChild(lock);
+  }
   if (entry.kind !== "image") {
     const badge = document.createElement("span");
     badge.className = "galleryBadge";
@@ -580,7 +590,18 @@ function updateBulkBar() {
     await refreshStrip();
   });
 
-  bar.append(count, move, hide, clear, invert);
+  // 🔐 for the plain files among the ticked ones. Not shown when every one of them is
+  // already sealed — there is nothing for it to do.
+  const plainIds = ids.filter((id) => !id.startsWith("sealed/"));
+  const seal = document.createElement("button");
+  seal.type = "button";
+  seal.className = "secondary";
+  seal.textContent = t("gal_seal");
+  seal.title = t("gal_sealSelHint");
+  seal.hidden = !plainIds.length;
+  seal.addEventListener("click", () => sealItems(plainIds));
+
+  bar.append(count, move, hide, seal, clear, invert);
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +620,7 @@ let stripHasMore = false;
 let stripKey = "";              // the filter the loaded pages belong to; a change resets paging
 let stripLoading = false;
 let flashIds = new Set();     // ids to highlight on the next strip render
+let stripSealedHidden = 0;     // encrypted files the strip's query kept back (they start hidden)
 // Dropping a file that is already filed adds nothing, so "nothing happened" is exactly
 // what the screen would otherwise show. These ids get their own highlight — the answer
 // to "did that work?" is the file itself, pointed at.
@@ -813,7 +835,13 @@ async function pinsToShow() {
       if (e && e.path) pinEntries.set(id, e);
     } catch { /* it will simply not be pinned */ }
   }));
-  return missing.map((id) => pinEntries.get(id)).filter(Boolean).sort((a, b) => b.ts - a.ts);
+  // Except an encrypted file that is hidden (they start that way): a render in an
+  // encrypted chat already shows in its bubble, and popping it onto the strip would undo
+  // the very point of hiding it. Shown only when the filter itself lets hidden files in.
+  const showHidden = !!currentFilter().hidden;
+  return missing.map((id) => pinEntries.get(id))
+    .filter((e) => e && (showHidden || !(e.sealed && e.hidden)))
+    .sort((a, b) => b.ts - a.ts);
 }
 
 // Re-read the strip. Keeps whatever depth the user has already scrolled to, so a finished
@@ -849,7 +877,7 @@ async function loadStripPage(f, { reset, limit = STRIP_PAGE } = {}) {
     catch { return; }
     const raw = r.items || [];
     const last = raw[raw.length - 1];
-    if (reset) stripCursor = null;
+    if (reset) { stripCursor = null; stripSealedHidden = r.sealedHidden || 0; }
     if (last) stripCursor = { ts: last.ts, path: last.path };
     const page = applySourceFilter(raw, f.source);
     stripItems = reset ? page : [...stripItems, ...page];
@@ -877,7 +905,14 @@ async function paintStrip() {
   let at = row.firstChild;
   for (const e of shown) {
     let cell = existing.get(e.path);
-    if (cell && cell.dataset.sig !== stripSig(e)) { const fresh = stripTile(e); cell.replaceWith(fresh); cell = fresh; }
+    if (cell && cell.dataset.sig !== stripSig(e)) {
+      const fresh = stripTile(e);
+      // The insertion point itself may be the cell being replaced: it must follow, or the
+      // next insertBefore aims at a node that has just left the row.
+      if (at === cell) at = fresh;
+      cell.replaceWith(fresh);
+      cell = fresh;
+    }
     else if (!cell) cell = stripTile(e);
     else paintStripHighlight(cell);
     existing.delete(e.path);
@@ -896,7 +931,9 @@ async function paintStrip() {
     // bar, which is what this used to be, reads as broken in all three.
     const onlyFolder = f.folder && !(f.q || f.type || f.source || f.model || f.rating);
     empty.textContent = onlyFolder ? t("gal_folderEmpty")
-      : filterIsOn(f) ? t("gal_noneMatch") : t("gal_stripEmpty");
+      : filterIsOn(f) ? t("gal_noneMatch")
+      : stripSealedHidden ? t("gal_emptySealedHidden", { n: stripSealedHidden })
+      : t("gal_stripEmpty");
     row.appendChild(empty);
     return;
   }
@@ -1001,13 +1038,18 @@ function flashStats(line, ms = 5000) {
   setTimeout(() => { if (note.textContent === line) note.textContent = was; }, ms);
 }
 
-async function uploadFiles(files) {
+// `sealed`: the files were dropped on the 🔐 half — they are filed encrypted (the same
+// header an attachment in an encrypted chat carries). That needs the vault unlocked, so
+// the file shows up and duplicates are recognised.
+async function uploadFiles(files, { sealed = false } = {}) {
   const all = [...files];
   if (!all.length) return;
+  if (sealed && !(await ensureUnlocked())) return;
   // Drop a folder's worth of stuff and some of it will not be media. Those are
   // counted and reported, not turned into a modal — a stray .txt is not an error
   // worth blocking the drop for.
   const list = all.filter(isMediaFile);
+  const plainTwins = new Set();
   // Each drop answers for itself. Carrying the last one's marks forward would show a file
   // dropped twice in quick succession as still-new instead of "you already have this" —
   // the highlight has to describe THIS drop.
@@ -1019,10 +1061,12 @@ async function uploadFiles(files) {
       const r = await fetch("/api/gallery/upload", {
         method: "POST",
         headers: { "Content-Type": f.type || "application/octet-stream",
-                   "X-Gallery-Name": encodeURIComponent(f.name || "") },
+                   "X-Gallery-Name": encodeURIComponent(f.name || ""),
+                   ...(sealed ? { "X-Gallery-Sealed": "1" } : {}) },
         body: f,
       });
       const j = await r.json().catch(() => null);
+      if (j?.plainTwin) plainTwins.add(j.plainTwin);
       if (r.ok && j && j.id) {
         if (j.deduped) {
           deduped++;
@@ -1041,7 +1085,7 @@ async function uploadFiles(files) {
   const skipped = all.length - list.length;
   const parts = [];
   // "added 0" only when it is the whole story — otherwise the count that matters leads.
-  if (added || !(deduped || skipped || failed.length)) parts.push(t("gal_dropAdded", { n: added }));
+  if (added || !(deduped || skipped || failed.length)) parts.push(t(sealed && added ? "gal_dropAddedSealed" : "gal_dropAdded", { n: added }));
   if (deduped) parts.push(t("gal_dropDuplicate", { n: deduped }));
   if (skipped) parts.push(t("gal_dropSkipped", { n: skipped }));
   if (failed.length) parts.push(t("gal_dropFailed", { n: failed.length }));
@@ -1052,10 +1096,23 @@ async function uploadFiles(files) {
   // shut would report into a box nobody can see, so the strip gets the same line.
   if (!el("galleryOverlay")?.classList.contains("isOpen")) stripNote(line);
   if (failed.length) console.warn("[gallery] upload failed:\n" + failed.join("\n"));
+  // Encrypting a file while the same bytes stay filed in the clear protects nothing:
+  // offer to encrypt that copy too. It folds into the encrypted one just dropped.
+  if (plainTwins.size) await sealItems([...plainTwins], { intro: t("gal_dropPlainTwin", { n: plainTwins.size }) });
 }
 
 // Both the gallery overlay and the filmstrip take drops. Wired with one function so
 // the two cannot drift apart.
+//
+// Once encryption is set up the zone splits in two: the left half files plainly, the
+// right half (🔐) files encrypted. A choice made at the drop, rather than a switch
+// somewhere that is easy to forget is on — or off.
+const sealZoneOn = () => !!vaultState.configured;
+const onSealedHalf = (node, ev) => {
+  const r = node.getBoundingClientRect();
+  return sealZoneOn() && ev.clientX > r.left + r.width / 2;
+};
+
 function wireDropZone(node) {
   if (!node) return;
   let depth = 0;   // dragenter/leave fire for every child; count instead of guessing
@@ -1063,6 +1120,7 @@ function wireDropZone(node) {
     if (!ev.dataTransfer?.types.includes("Files")) return;
     ev.preventDefault();
     ev.dataTransfer.dropEffect = "copy";
+    node.classList.toggle("isDropSealed", onSealedHalf(node, ev));
   });
   node.addEventListener("dragenter", (ev) => {
     if (!ev.dataTransfer?.types.includes("Files")) return;
@@ -1074,18 +1132,24 @@ function wireDropZone(node) {
     depth++;
     // Read at drag time so a language switch needs no re-wiring; CSS shows it
     // through content: attr(data-drophint).
-    node.dataset.drophint = t("gal_dropHint");
+    const split = sealZoneOn();
+    node.dataset.drophint = t(split ? "gal_dropHintPlain" : "gal_dropHint");
+    node.dataset.drophintSealed = t("gal_dropHintSealed");
+    node.classList.toggle("hasSealZone", split);
     node.classList.add("isDropTarget");
   });
   node.addEventListener("dragleave", () => {
-    if (--depth <= 0) { depth = 0; node.classList.remove("isDropTarget"); }
+    if (--depth <= 0) { depth = 0; node.classList.remove("isDropTarget", "isDropSealed"); }
   });
   node.addEventListener("drop", (ev) => {
     if (!ev.dataTransfer?.types.includes("Files")) return;
     ev.preventDefault();
     depth = 0;
-    node.classList.remove("isDropTarget");
-    uploadFiles(ev.dataTransfer.files);
+    const sealed = onSealedHalf(node, ev);
+    node.classList.remove("isDropTarget", "isDropSealed");
+    // Copied out now: the unlock dialog may come first, and the drop's FileList is not
+    // guaranteed to outlive the event.
+    uploadFiles([...ev.dataTransfer.files], { sealed });
   });
 }
 
@@ -1503,7 +1567,11 @@ function renderDetail() {
   hideBtn.classList.add("galleryHideBtn");
   hideBtn.classList.toggle("isHidden", !!e.hidden);
 
-  act(t("gal_reveal"), async () => {
+  // 🔐 — encrypt a file that is filed in the clear. Offered even before encryption is set
+  // up: the click walks through the setup first (ensureUnlocked).
+  if (!e.sealed) act(t("gal_seal"), () => sealItems([e.path]), t("gal_sealHint"));
+  // A sealed file in Finder is ciphertext — no "show in folder" for it.
+  if (!e.sealed) act(t("gal_reveal"), async () => {
     await fetch("/api/gallery/reveal", { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: e.path }) });
   });
@@ -1660,6 +1728,85 @@ async function deleteItem(entry) {
   await refreshStrip();
 }
 
+// 🔐 — encrypt files that are filed in the clear (server: sealExisting). The server seals
+// a copy, deletes the plain file, repoints the archives and rewrites its ledger; this
+// side repoints the conversations open here, which only this browser holds. `intro`
+// replaces the opening question when the caller has already said why (a drop whose
+// files were also here unencrypted).
+export async function sealItems(ids, { intro } = {}) {
+  const list = [...new Set(ids || [])].filter((id) => id && !id.startsWith("sealed/"));
+  if (!list.length) { flashStats(t("gal_sealNone")); return false; }
+  if (!(await ensureUnlocked())) return false;
+  await loadArchiveRefs();
+  // Where the clear text around it stays clear: unencrypted chats and (always plain) archives.
+  const plainTabs = new Set();
+  const archives = new Set();
+  for (const id of list) {
+    const r = refsFor(id);
+    for (const hit of r.live) if (!state.tabs.find((tb) => tb.id === hit.tabId)?.vault) plainTabs.add(hit.tabId);
+    for (const a of r.archived) archives.add(a.archive);
+  }
+  const parts = [intro || t("gal_sealConfirm", { n: list.length })];
+  if (plainTabs.size || archives.size) parts.push(t("gal_sealConfirmUsed", { tabs: plainTabs.size, archives: archives.size }));
+  if (!confirm(parts.join("\n\n"))) return false;
+
+  // A progress line, not a flash: a flash puts back whatever it replaced when it times
+  // out, and the result's flash below would then put "Encrypting…" back.
+  const note = el("galleryStats");
+  const was = note?.textContent ?? "";
+  const busy = t("gal_sealing", { n: list.length });
+  if (note) note.textContent = busy;
+  const unbusy = () => { if (note && note.textContent === busy) note.textContent = was; };
+  let out;
+  try {
+    const r = await fetch("/api/gallery/seal", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: list }) });
+    out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.error || `HTTP ${r.status}`);
+  } catch (e) {
+    unbusy();
+    flashStats(t("gal_sealFailed", { n: list.length }) + ` (${e.message})`, 8000);
+    return false;
+  }
+  unbusy();
+  const map = out.map || {};
+  const moved = Object.keys(map);
+  if (moved.length) {
+    repointTabs(map);
+    try { await saveTabsNow(); } catch (e) { console.error("[gallery] saving repointed conversations failed:", e); }
+    for (const id of moved) { selectedIds.delete(id); entryCache.delete(id); }
+    if (selected && map[selected.path]) selected = null;
+    deps.renderChat();
+  }
+  await loadArchiveRefs();
+  if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
+  await refreshStrip().catch(() => {});
+  const failed = (out.failed || []).length;
+  flashStats([moved.length ? t("gal_sealDone", { n: moved.length }) : "",
+              failed ? t("gal_sealFailed", { n: failed }) : ""].filter(Boolean).join(" · ") || t("gal_sealNone"), 6000);
+  if (failed) console.warn("[gallery] not encrypted:", out.failed);
+  return moved.length > 0;
+}
+
+// Point every message in the open conversations — or just in `tabs` — at new ids
+// ({ old: new }): the sealed ones, a chat's own copy. The same slots the reference scan
+// reads; a thumbnail slot stays a thumbnail slot.
+function repointTabs(map, tabs = state.tabs) {
+  const swap = (v) => {
+    const to = map[galleryIdOf(v)];
+    if (!to) return v;
+    return v.startsWith(GALLERY_PREFIX) ? galleryUrl(to) : galleryThumbUrl(to);
+  };
+  for (const tab of tabs || []) {
+    for (const msg of tab.messages || []) {
+      for (const f of LIVE_REF_FIELDS) {
+        if (Array.isArray(msg[f])) msg[f] = msg[f].map(swap);
+        else if (typeof msg[f] === "string") msg[f] = swap(msg[f]);
+      }
+    }
+  }
+}
+
 // 🧹 — the outlet for media kept when a conversation was deleted. Everything the
 // reference graph cannot account for gets TICKED, not deleted: the ordinary 🗑 then does
 // the deleting, with its own confirmation and its own "N of these are still referenced"
@@ -1667,14 +1814,29 @@ async function deleteItem(entry) {
 // files on one click, chosen by a graph the user cannot see, was too much to ask on trust.
 async function tidy() {
   setFilterMenuOpen(false);
+  // A locked encrypted chat's references are unknown here, so "nothing points at it"
+  // cannot be told apart from "a sealed chat does". Don't guess.
+  if (anySealedTab()) { flashStats(t("vault_cleanupBlocked"), 6000); return; }
   await loadArchiveRefs();
   // hidden=include: a hidden file is still on disk taking space, and "nothing points at
   // it" is exactly the verdict that makes it worth deleting rather than just tucking away.
-  const all = await fetch("/api/gallery/list?limit=500&hidden=include").then((r) => r.json()).catch(() => ({ items: [] }));
-  const orphans = (all.items || []).filter((e) => {
+  // owned=include for the same reason: a chat's own file nothing holds any more (its chat
+  // closed while the server was away, or the archive that kept it was deleted since).
+  const all = await fetch("/api/gallery/list?limit=500&hidden=include&owned=include").then((r) => r.json()).catch(() => ({ items: [] }));
+  let orphans = (all.items || []).filter((e) => {
     const r = refsFor(e.path);
     return !r.live.length && !r.archived.length;
   });
+  // Those go back to the gallery first, so they can be seen — and ticked — like any
+  // other file. A copy whose original is still there is folded into it instead: there
+  // is nothing left of it to tick.
+  const strays = orphans.filter((e) => e.ownerTab);
+  if (strays.length) {
+    const back = await postJson("/api/gallery/unclaim", { ids: strays.map((e) => e.path) }).catch(() => null);
+    const folded = new Set(Object.keys(back?.map || {}));
+    orphans = orphans.filter((e) => !folded.has(e.path));
+    for (const e of strays) entryCache.delete(e.path);
+  }
   // Not alert(): it freezes a headless run outright, and this is a status, not a question.
   if (!orphans.length) { flashStats(t("gal_tidyNone")); return; }
   // Clear the facets first. Ticking files the filter is hiding would show a count with
@@ -1695,7 +1857,8 @@ async function tidy() {
   // 240 sit above 200 visible ticks and look like a bug.
   const offPage = orphans.length - orphans.filter((e) => items.some((x) => x.path === e.path)).length;
   flashStats(t("gal_tidyPicked", { n: orphans.length, size: fmtSize(bytes) })
-    + (offPage > 0 ? ` ${t("gal_tidyOffPage", { n: offPage })}` : ""), 9000);
+    + (offPage > 0 ? ` ${t("gal_tidyOffPage", { n: offPage })}` : "")
+    + (strays.length ? ` ${t("own_tidyStrays", { n: strays.length })}` : ""), 9000);
 }
 
 let archiveRefsLoaded = false;   // "" and {} are both real answers — a flag, not a size check
@@ -1733,6 +1896,153 @@ export async function deleteGalleryFiles(ids) {
   if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
   await refreshStrip().catch(() => {});
   return { ok: true, ...out };
+}
+
+// ---------------------------------------------------------------------------
+// A chat's own files (📎 on a bubble's picture or clip). A conversation can take a file
+// for itself: it leaves the grid and the strip, and it is deleted when the chat lets go
+// of it — the chat closed or cleared, or the last bubble showing it removed — unless an
+// archive still holds it. Server: claimForChat / releaseOwned in server/gallery.js.
+// ---------------------------------------------------------------------------
+
+async function postJson(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(out.error || `HTTP ${r.status}`), { status: r.status });
+  return out;
+}
+
+// Every gallery id these messages point at, in any media slot, by either prefix.
+function idsInMessages(messages) {
+  const ids = new Set();
+  for (const msg of messages || []) {
+    for (const f of LIVE_REF_FIELDS) {
+      const v = msg?.[f];
+      const arr = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
+      for (const s of arr) { const id = galleryIdOf(s); if (id) ids.add(id); }
+    }
+  }
+  return ids;
+}
+
+// What every open conversation (but `except`) points at — one scan, not one per id.
+const liveIdSet = (except) => idsInMessages((state.tabs || []).filter((tb) => tb !== except).flatMap((tb) => tb.messages || []));
+
+// A request that 423s on an encrypted file: unlock, then try once more.
+async function withUnlock(fn) {
+  try { return await fn(); }
+  catch (e) {
+    if (e.status !== 423 || !(await ensureUnlocked())) throw e;
+    return fn();
+  }
+}
+
+const refreshViews = async () => {
+  if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
+  await refreshStrip().catch(() => {});
+};
+
+// 📎 on a file in the gallery: `tab` takes it. When nothing but this chat uses it, the
+// file itself becomes the chat's and leaves the gallery. When another chat or an archive
+// uses it too, those keep the gallery's file and this chat gets a copy of its own — the
+// one case that costs disk, so the one case that asks. "This chat" includes the archive
+// it was saved to (tab.sourceArchive): that is the same conversation, not someone else.
+// Resolves to { id, copied } — `id` is what the chat points at now — or null.
+export async function claimForChat(id, tab) {
+  if (!id || !tab) return null;
+  await loadArchiveRefs();
+  const r = refsFor(id);
+  const chats = new Set(r.live.filter((h) => h.tabId !== tab.id).map((h) => h.tabId));
+  const archives = new Set(r.archived.map((a) => a.archive).filter((a) => a !== tab.sourceArchive));
+  const copy = chats.size + archives.size > 0;
+  if (copy && !confirm(t("own_confirmCopy", { chats: chats.size, archives: archives.size }))) return null;
+  let out;
+  try { out = await withUnlock(() => postJson("/api/gallery/claim", { id, tab: tab.id, copy })); }
+  catch (e) { alert(t("own_failed", { error: e.message })); return null; }
+  if (out.entry) entryCache.set(out.id, out.entry);
+  if (out.copied) {
+    repointTabs({ [id]: out.id }, [tab]);
+    try { await saveTabsNow(); } catch (e) { console.error("[gallery] saving the repointed chat failed:", e); }
+  } else {
+    selectedIds.delete(id);
+    if (selected?.path === id) selected = null;
+  }
+  await refreshViews();
+  return { id: out.id, copied: !!out.copied };
+}
+
+// 📎 on a chat's own file: back to the gallery. A copy whose original is still there is
+// folded into it, which repoints every open chat (and, server-side, every archive) at
+// the original. Resolves to the id the chats point at now, or null.
+export async function returnToGallery(id) {
+  if (!id) return null;
+  let out;
+  try { out = await withUnlock(() => postJson("/api/gallery/unclaim", { id })); }
+  catch (e) { alert(t("own_failed", { error: e.message })); return null; }
+  const to = out.ids?.[0] || id;
+  entryCache.delete(id);
+  entryCache.delete(to);
+  if (Object.keys(out.map || {}).length) {
+    repointTabs(out.map);
+    try { await saveTabsNow(); } catch (e) { console.error("[gallery] saving the repointed chats failed:", e); }
+  }
+  // Back on the strip, lit like anything new, so it is plain where it went.
+  onMediaAdded([to]);
+  if (isPanelOverlayOpen("galleryOverlay")) await refresh().catch(() => {});
+  return to;
+}
+
+// A chat let go of these files (bubbles removed, the chat closed or cleared). The ones
+// that are some chat's own and that no open chat still shows get deleted; the server
+// checks the archives and ignores anything that is not chat-owned, so `ids` may be every
+// file the chat ever showed. A locked encrypted chat could show anything — then only
+// `owner`'s own files are let go of, and nothing at all without an owner.
+export async function releaseChatMedia(ids, owner) {
+  const live = liveIdSet(null);
+  const list = [...new Set(ids || [])].filter((id) => id && !live.has(id));
+  if (!list.length) return [];
+  const narrow = anySealedTab();
+  if (narrow && !owner) return [];
+  try {
+    const out = await postJson("/api/gallery/release", { ids: list, ...(narrow ? { owner } : {}) });
+    for (const id of out.removed || []) entryCache.delete(id);
+    return out.removed || [];
+  } catch (e) {
+    console.warn("[gallery] could not let go of a chat's files:", e.message);
+    return [];
+  }
+}
+
+// One chat's own files that would go with it: none of them archived, none shown by
+// another open chat. Quick or nothing — this stands between a click and a question.
+async function doomedWith(tab) {
+  let items = [];
+  try {
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(2000) : undefined;
+    items = (await fetch(`/api/gallery/owned?tab=${encodeURIComponent(tab.id)}`, { signal }).then((r) => r.json())).items || [];
+  } catch { return []; }
+  if (!items.length) return [];
+  const others = liveIdSet(tab);
+  return items.filter((o) => !o.archived && !others.has(o.id));
+}
+
+// The words the close / clear question gets for them ("" when there are none).
+export async function chatOwnedNote(tab) {
+  if (!tab) return "";
+  const doomed = await doomedWith(tab);
+  return doomed.length ? `\n\n${t("own_closeNote", { n: doomed.length })}` : "";
+}
+
+// The chat `tabId` is gone, or emptied: let go of its own files and of everything its
+// old messages showed.
+export async function releaseTabMedia(tabId, messages) {
+  if (!tabId) return [];
+  let owned = [];
+  try {
+    owned = ((await fetch(`/api/gallery/owned?tab=${encodeURIComponent(tabId)}`).then((r) => r.json())).items || []).map((o) => o.id);
+  } catch { /* server away: whatever is left is 🧹's */ }
+  // Nothing to repaint: none of these were ever on the grid or the strip.
+  return releaseChatMedia([...owned, ...idsInMessages(messages)], tabId);
 }
 
 // The gallery's filter controls are the single definition of "which media are we talking
@@ -1841,7 +2151,10 @@ async function refresh() {
       // "Nothing matches", "this folder is empty", and "nothing exists" are three
       // different things to be told.
       empty.textContent = all.length ? t("gal_noneMatch")
-        : activeFolder ? t("gal_folderEmpty") : t("gal_empty");
+        : activeFolder ? t("gal_folderEmpty")
+        // Not empty, just everything in it encrypted — and encrypted files start hidden.
+        : list.sealedHidden ? t("gal_emptySealedHidden", { n: list.sealedHidden })
+        : t("gal_empty");
       grid.appendChild(empty);
     }
     for (const e of items) grid.appendChild(tileFor(e));
@@ -1889,7 +2202,11 @@ async function refresh() {
       n: stats.count, size: fmtSize(stats.bytes),
       images: stats.images, videos: stats.videos,
       thumbs: fmtSize(stats.thumbBytes),
-    }) + (filterIsOn(f) ? ` · ${t("gal_shown", { n: items.length })}` : "");
+    }) + (filterIsOn(f) ? ` · ${t("gal_shown", { n: items.length })}` : "")
+      // Encrypted chats' items, counted but not listed while locked…
+      + (list.sealedLocked ? ` · ${t("gal_sealedLocked", { n: list.sealedLocked })}` : "")
+      // …and, unlocked, kept back because encrypted files start hidden.
+      + (list.sealedHidden ? ` · ${t("gal_sealedHidden", { n: list.sealedHidden })}` : "");
   }
 
   if (selected && !items.some((e) => e.path === selected.path)) { selected = null; }
@@ -1935,6 +2252,15 @@ export async function openGallery() {
   openPanelOverlay("galleryOverlay");
   await loadArchiveRefs();
   await refresh();
+}
+
+// Lock: sealed items leave the grid and the strip; unlock: they come back.
+for (const ev of ["hk-vault-locked", "hk-vault-unlocked"]) {
+  window.addEventListener(ev, () => {
+    if (ev === "hk-vault-locked" && selected?.sealed) selected = null;
+    if (isPanelOverlayOpen("galleryOverlay")) refresh().catch(() => {});
+    refreshStrip().catch(() => {});
+  });
 }
 
 export function closeGallery() {
@@ -1983,6 +2309,12 @@ export function initGallery() {
   // keeps the row's own scrolling off the main thread's critical path.
   el("galleryStripRow")?.addEventListener("scroll", onStripScroll, { passive: true });
   window.addEventListener("hk-media-added", (ev) => onMediaAdded(ev.detail && ev.detail.ids));
+  // A chat's own files go with it (📎): said in the close question, done once it is closed.
+  setCloseTabNote(chatOwnedNote);
+  window.addEventListener("hk-tab-closed", (ev) => {
+    const { tabId, tab } = ev.detail || {};
+    releaseTabMedia(tabId, tab?.messages);
+  });
   wireDropZone(el("galleryOverlay"));
   wireDropZone(el("galleryStrip"));
   refreshStrip();

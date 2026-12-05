@@ -19,15 +19,37 @@
 //
 // IDs are the gallery-relative path ("2026-08/<name>.mp4"). One key, never two, so the
 // ledger and the filesystem cannot drift apart.
+//
+// Sealed media (encryption.md §4.3) — what an encrypted chat generates or attaches:
+//   gallery/sealed/2026-11/<random>.<ext>      the file, sealed (vault-crypto format)
+//   gallery/sealed/2026-11/.<random>.<ext>.jpg  its thumbnails, sealed too
+// Its ledger line carries only { path, ts, kind, sealed, bytes, enc }: the prompt, model,
+// seed, names, description, folder and rating are inside `enc` (sealed JSON). While the
+// vault is locked — or for a caller without an unlocked session — a sealed item is
+// counted, never listed, and its bytes are refused with 423. Served bytes are no-store.
+//
+// Chat-owned items — a picture or clip a conversation has taken for itself (the 📎 on a
+// bubble): the entry carries `ownerTab`, and from then on it is that chat's, not the
+// gallery's. See "chat-owned items" below.
+//   gallery/chat/2026-11/<same name as the original>   a chat's own COPY (sealed/chat/… when sealed)
+// Claiming a file nothing else uses moves nothing: the entry is relabelled where it is.
 
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const { execFile } = require("child_process");
 const config = require("./config");
-const { sendJson, readBody, findCommand } = require("./utils");
+const { sendJson, readBody } = require("./utils");
+const { findTool } = require("./find-tool");
+const vault = require("./vault");
+const vc = require("./vault-crypto");
 
 const GALLERY_DIR = path.join(config.DATA_DIR, "gallery");
+const SEALED_ROOT = "sealed";
+const isSealedId = (id) => String(id || "").startsWith(`${SEALED_ROOT}/`);
+const mediaCtx = (id) => `media:${id}`;
+const metaCtx = (id) => `media-meta:${id}`;
+const thumbCtx = (id, variant) => `media-thumb:${id}:${variant || ""}`;
 const INDEX_FILE = path.join(GALLERY_DIR, "index.jsonl");
 
 const MIME_EXT = {
@@ -44,6 +66,66 @@ let entries = null;          // Map<id, entry> — live entries, tombstones appl
 let hashIndex = null;        // Map<contentHash, id> — upload dedup
 let folders = null;          // Map<fid, {fid, name, ts}> — virtual folders (metadata only)
 let tombstoneCount = 0;
+// Decrypted views of sealed entries (id → entry). Only while the vault is unlocked.
+const sealedCache = new Map();
+// Former plain id → the sealed id it became (sealExisting). Read out of the sealed
+// metadata, so it exists only while unlocked — the old name says when, with which model
+// and from which file, and leaving it in the clear would undo half of the encryption.
+let forwardMap = null;
+vault.onLock(() => { sealedCache.clear(); forwardMap = null; });
+
+// What an entry IS, for anyone allowed to see it: the ledger record itself, or — for a
+// sealed one — its decrypted metadata. null when it cannot be read right now.
+function view(rec) {
+  if (!rec) return null;
+  if (!rec.sealed) return rec;
+  if (!vault.isUnlocked()) return null;
+  let v = sealedCache.get(rec.path);
+  if (!v) {
+    try {
+      const plain = JSON.parse(vault.openBuffer(Buffer.from(rec.enc, "base64"), metaCtx(rec.path)).toString("utf8"));
+      v = { ...plain, path: rec.path, sealed: true, ts: rec.ts, kind: rec.kind, bytes: rec.bytes };
+    } catch (e) {
+      console.warn(`[gallery] sealed entry ${rec.path} unreadable: ${e.message}`);
+      return null;
+    }
+    sealedCache.set(rec.path, v);
+  }
+  return v;
+}
+
+// A sealed entry's ledger line from its full (plain) metadata.
+function sealRecord(plain) {
+  const { path: id, ts, kind, bytes } = plain;
+  const inner = { ...plain };
+  for (const k of ["path", "ts", "kind", "bytes", "sealed", "sealedHash", "deduped"]) delete inner[k];
+  const rec = { path: id, ts, kind, sealed: true, bytes, enc: vault.sealBuffer(JSON.stringify(inner), metaCtx(id)).toString("base64") };
+  if (plain.sealedHash) rec.sealedHash = plain.sealedHash;
+  return rec;
+}
+
+// Change one entry the ledger way (append a fresh full record, later line wins). For a
+// sealed entry the change is made on its decrypted view and sealed again — so it needs
+// the vault unlocked (throws 423 otherwise).
+function updateEntry(id, fn) {
+  load();
+  const cur = entries.get(id);
+  if (!cur) return null;
+  if (!cur.sealed) {
+    const next = fn({ ...cur });
+    entries.set(id, next);
+    append(next);
+    return next;
+  }
+  const plain = view(cur);
+  if (!plain) throw Object.assign(new Error("vault locked"), { status: 423, locked: true });
+  const nextPlain = fn({ ...plain });
+  const rec = { ...sealRecord(nextPlain), ...(cur.sealedHash ? { sealedHash: cur.sealedHash } : {}) };
+  entries.set(id, rec);
+  sealedCache.set(id, nextPlain);
+  append(rec);
+  return nextPlain;
+}
 
 function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
@@ -67,6 +149,7 @@ function load() {
     if (rec.op === "delete") {
       const gone = entries.get(rec.path);
       if (gone?.contentHash) hashIndex.delete(gone.contentHash);
+      if (gone?.sealedHash) hashIndex.delete(gone.sealedHash);
       entries.delete(rec.path);
       tombstoneCount++;
     } else if (rec.op === "folder") {
@@ -77,7 +160,14 @@ function load() {
       if (rec.fid) folders.delete(rec.fid);
     } else if (rec.path) {
       entries.set(rec.path, rec);
-      if (rec.contentHash) hashIndex.set(rec.contentHash, rec.path);
+      // A chat-owned item is nobody's dedup target (see claimForChat). Its line can come
+      // AFTER the one that indexed it, so the mapping is taken back, not just skipped.
+      // (A sealed one's owner is inside `enc`; recordSealed checks it on a hit instead.)
+      if (rec.contentHash) {
+        if (!rec.ownerTab) hashIndex.set(rec.contentHash, rec.path);
+        else if (hashIndex.get(rec.contentHash) === rec.path) hashIndex.delete(rec.contentHash);
+      }
+      if (rec.sealedHash) hashIndex.set(rec.sealedHash, rec.path);
     }
   }
   if (bad) console.warn(`[gallery] skipped ${bad} unparseable ledger line(s)`);
@@ -155,17 +245,25 @@ function record({ kind, mime, b64, buffer, meta = {} }) {
   if (!buf.length) throw new Error("empty media buffer");
 
   const source = meta.source === "upload" ? "upload" : "generated";
+  const wantDedup = meta.dedup !== undefined ? !!meta.dedup : source === "upload";
+  // Attached in a chat that owns these exact bytes already — its own picture dragged back
+  // into its composer as the next reference image: that IS the chat's file. Filing it
+  // again would put a copy back in the gallery the user just took it out of.
+  if (wantDedup && meta.tab) {
+    const own = ownedTwin(buf, String(meta.tab), !!meta.sealed);
+    if (own) return { ...own, deduped: true };
+  }
+  if (meta.sealed) return recordSealed({ kind, mime, buf, meta, source });
 
   // Content dedup, for every path that registers media we did not just render: the same
   // reference image gets dragged in over and over, and history migration re-imports the
   // same bytes from every message that copied them. Live renders skip it — their pixels
   // are unique by construction, and hashing a multi-hundred-MB video is not free.
   let contentHash;
-  const wantDedup = meta.dedup !== undefined ? !!meta.dedup : source === "upload";
   if (wantDedup) {
     contentHash = crypto.createHash("sha256").update(buf).digest("hex");
     const hit = hashIndex.get(contentHash);
-    if (hit && entries.has(hit) && fs.existsSync(path.join(GALLERY_DIR, hit))) {
+    if (hit && entries.has(hit) && !entries.get(hit).ownerTab && fs.existsSync(path.join(GALLERY_DIR, hit))) {
       return { ...entries.get(hit), deduped: true };
     }
   }
@@ -201,6 +299,21 @@ function record({ kind, mime, b64, buffer, meta = {} }) {
     source,
     mime: mime || EXT_MIME[ext] || "application/octet-stream",
     bytes: buf.length,
+    ...describedBy(meta),
+    contentHash,
+  };
+  for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
+
+  entries.set(id, entry);
+  if (contentHash) hashIndex.set(contentHash, id);
+  append(entry);
+  return entry;
+}
+
+// The descriptive half of an entry — what a render or upload says about itself. Shared by
+// plain and sealed records (a sealed one keeps all of it inside `enc`).
+function describedBy(meta) {
+  return {
     model: meta.model,          // the exact file that ran — for reproduction / forensics
     modelId: meta.modelId,      // canonical identity — what the UI groups and filters by
     prompt: meta.prompt,
@@ -225,14 +338,140 @@ function record({ kind, mime, b64, buffer, meta = {} }) {
     partial: meta.partial,          // salvaged prefix of an interrupted render
     migrated: meta.migrated,        // came from the one-time history migration, not a fresh render
     fromArchive: meta.fromArchive,  // which archive it was pulled out of, when migrated
-    contentHash,
   };
-  for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
+}
 
-  entries.set(id, entry);
-  if (contentHash) hashIndex.set(contentHash, id);
-  append(entry);
-  return entry;
+// An encrypted chat's media. Writing needs only the vault's public key (a render can
+// finish after the auto-lock). The name is random: nothing about the content, the model
+// or the time is in it. Upload dedup uses a keyed hash, and only while unlocked — a bare
+// sha256 in the ledger would let anyone confirm "this exact picture is in here".
+//
+// Encrypted files start out HIDDEN (🙈): unlocking is for the chat that made them, not
+// a reason for them to turn up on the gallery's grid and filmstrip in front of whoever
+// is looking at the screen. 👁 Unhide puts one back like any hidden file.
+function recordSealed({ kind, mime, buf, meta, source }) {
+  const wantDedup = meta.dedup !== undefined ? !!meta.dedup : source === "upload";
+  let sealedHash;
+  if (wantDedup && vault.isUnlocked()) {
+    sealedHash = sealedHashOf(buf);
+    const hit = hashIndex.get(sealedHash);
+    if (hit && entries.has(hit) && fs.existsSync(path.join(GALLERY_DIR, hit))) {
+      const v = view(entries.get(hit));
+      if (v && !v.ownerTab) return withPlainTwin({ ...v, deduped: true }, buf, source);
+    }
+  }
+  const when = meta.ts ? new Date(meta.ts) : new Date();
+  const plain = writeSealedItem(buf, {
+    ts: when.getTime(), kind: kind || "image", source, mime,
+    ...describedBy(meta), hidden: true,
+  }, extFor(mime, kind), sealedHash);
+  return withPlainTwin(plain, buf, source);
+}
+
+// A sealed drop whose bytes are ALSO filed in the clear: the caller is told (plainTwin),
+// because encrypting one copy while the other sits next to it in plain text protects
+// nothing. Only uploads carry a content hash, so only an uploaded twin is found.
+function withPlainTwin(entry, buf, source) {
+  if (source !== "upload") return entry;
+  const twin = hashIndex.get(crypto.createHash("sha256").update(buf).digest("hex"));
+  return twin && entries.get(twin) && !entries.get(twin).sealed ? { ...entry, plainTwin: twin } : entry;
+}
+
+// The one place a sealed item is created. `fields` is its full plain metadata (without
+// path/bytes, which are decided here); the name is random, so nothing about the content,
+// the model or the time is in it. `at` ({ rel, name }) files it elsewhere under a given
+// (already random) name instead — a chat's own copy keeps the name the chat knows it by.
+function writeSealedItem(buf, fields, ext, sealedHash, at) {
+  const when = new Date(fields.ts || Date.now());
+  const rel = at?.rel || `${SEALED_ROOT}/${monthOf(when)}`;
+  const dirAbs = path.join(GALLERY_DIR, rel);
+  ensureDir(dirAbs);
+  let name = at?.name && !fs.existsSync(path.join(dirAbs, at.name)) ? at.name : null;
+  while (!name || fs.existsSync(path.join(dirAbs, name))) name = `${crypto.randomBytes(8).toString("hex")}.${ext}`;
+  const id = `${rel}/${name}`;
+  vault.writeSealed(path.join(dirAbs, name), buf, mediaCtx(id), { keepPrev: false });
+  const plain = {
+    ...fields, path: id, ts: when.getTime(), kind: fields.kind || "image",
+    mime: fields.mime || EXT_MIME[ext] || "application/octet-stream",
+    bytes: buf.length, sealed: true,
+  };
+  for (const k of Object.keys(plain)) if (plain[k] === undefined) delete plain[k];
+  const rec = sealRecord(plain);
+  if (sealedHash) { rec.sealedHash = sealedHash; hashIndex.set(sealedHash, id); }
+  entries.set(id, rec);
+  if (vault.isUnlocked()) sealedCache.set(id, plain);
+  append(rec);
+  return plain;
+}
+
+// The keyed content hash sealed items dedup on. Needs the vault unlocked.
+function sealedHashOf(buf) {
+  const key = vault.derivedKey("gallery-dedup");
+  try { return "h" + crypto.createHmac("sha256", key).update(buf).digest("hex"); }
+  finally { key.fill(0); }
+}
+
+// Encrypt an item that is already filed in the clear (plan §4.3 "加密已有作品"): seal a
+// copy, carry every field across (prompt, rating, folder, description …) inside the
+// sealed metadata, seal the thumbnails that already exist, then delete the plain file
+// and its thumbnails. Returns the sealed id, or null when the item already was one.
+// Callers then repoint the references (rewriteArchiveRefs here, the browser for its
+// tabs) and compact the ledger, which is what takes the plain metadata off disk.
+//
+// The sealed copy starts hidden, as every encrypted file does (see recordSealed).
+//
+// When the same bytes are already sealed (dropped into an encrypted chat earlier), that
+// item is reused rather than doubled, hidden or not as the user left it. Either way the
+// old id is remembered — inside the sealed metadata — so a reference nobody could repoint
+// (another browser's tabs) still resolves while unlocked.
+function sealExisting(id) {
+  load();
+  const cur = entries.get(id);
+  if (!cur) throw Object.assign(new Error("not in gallery"), { status: 404 });
+  if (cur.sealed) return null;
+  if (!vault.isUnlocked()) throw Object.assign(new Error("vault locked"), { status: 423, locked: true });
+  const abs = absPathOf(id);
+  if (!abs || !fs.existsSync(abs)) throw Object.assign(new Error("file missing"), { status: 404 });
+  const buf = fs.readFileSync(abs);
+  const sealedHash = sealedHashOf(buf);
+  const hit = hashIndex.get(sealedHash);
+  let to;
+  if (hit && entries.get(hit)?.sealed && fs.existsSync(path.join(GALLERY_DIR, hit))) {
+    to = hit;
+    updateEntry(hit, (p) => ({ ...p, formerIds: [...new Set([...(p.formerIds || []), id])] }));
+  } else {
+    const fields = { ...cur, formerIds: [id], hidden: true };
+    for (const k of ["path", "bytes", "sealed", "sealedHash", "contentHash", "deduped", "enc"]) delete fields[k];
+    const ext = path.extname(abs).slice(1).toLowerCase() || extFor(cur.mime, cur.kind);
+    to = writeSealedItem(buf, fields, ext, sealedHash).path;
+    // Thumbnails that exist are sealed across rather than re-rendered: some of them were
+    // made by a browser (no ffmpeg here, or a 3D model) and cannot be made again on demand.
+    for (const variant of ["", ...Object.keys(THUMB_VARIANTS)]) {
+      const from = thumbPathOf(id, variant);
+      const dest = thumbPathOf(to, variant);
+      if (!from || !dest || !fs.existsSync(from)) continue;
+      try { vault.writeSealed(dest, fs.readFileSync(from), thumbCtx(to, variant), { keepPrev: false }); }
+      catch (e) { console.warn(`[gallery] thumbnail of ${id} not carried over: ${e.message}`); }
+    }
+  }
+  remove([id]);
+  if (forwardMap) forwardMap.set(id, to);
+  return to;
+}
+
+// Where a former plain id lives now (see sealExisting). Only while unlocked.
+function forwardOf(id) {
+  if (!vault.isUnlocked()) return null;
+  load();
+  if (!forwardMap) {
+    forwardMap = new Map();
+    for (const rec of entries.values()) {
+      if (!rec.sealed) continue;
+      for (const f of view(rec)?.formerIds || []) forwardMap.set(f, rec.path);
+    }
+  }
+  const to = forwardMap.get(id);
+  return to && entries.has(to) ? to : null;
 }
 
 // Never let a bookkeeping failure break a generation that already succeeded: the user's
@@ -252,7 +491,18 @@ function recordMany(items) {
 
 // ---------------------------------------------------------------- read
 
-function get(id) { load(); return entries.get(id) || null; }
+// `canSee` = the caller may read sealed entries (it holds an unlocked session). Server-side
+// callers acting for such a request pass true; the default is the server's own state.
+function get(id, canSee = vault.isUnlocked()) {
+  load();
+  const rec = entries.get(id);
+  if (!rec) return null;
+  if (rec.sealed && !canSee) return null;
+  return view(rec);
+}
+
+/** Is this id a sealed (encrypted-chat) item? */
+function isSealed(id) { return isSealedId(id); }
 
 function absPathOf(id) {
   const abs = path.normalize(path.join(GALLERY_DIR, id));
@@ -261,16 +511,36 @@ function absPathOf(id) {
   return abs.startsWith(GALLERY_DIR) ? abs : null;
 }
 
-function list({ type, model, source, q, rating, hidden, before, beforePath, limit = 60, folder } = {}) {
+function list({ type, model, source, q, rating, hidden, owned, before, beforePath, limit = 60, folder, canSee = false } = {}) {
   load();
   const needle = String(q || "").toLowerCase();
-  let all = [...entries.values()];
+  let all = [];
+  let sealedLocked = 0;
+  for (const rec of entries.values()) {
+    if (!rec.sealed) { all.push(rec); continue; }
+    const v = canSee ? view(rec) : null;
+    if (v) all.push(v); else sealedLocked++;
+  }
+  // A chat's own files are not the gallery's, so "" leaves them out like it leaves out
+  // hidden ones. "include" is for 🧹, which has to see a chat-owned file its chat let go
+  // of; "only" lists nothing but those.
+  if (owned === "only") all = all.filter((e) => !!e.ownerTab);
+  else if (owned !== "include") all = all.filter((e) => !e.ownerTab);
   // Hidden is the ONLY facet with a non-empty default: the point of hiding a file is that
   // it stops turning up, so "" excludes rather than "does not filter". "include" shows
   // everything, "only" is how you find what you hid in order to unhide it. Applied first
   // so every other facet counts within the visible set.
+  // Encrypted files start hidden, so the default view says how many it is keeping back
+  // (sealedHidden) — otherwise unlocking looks as if it did nothing.
+  let sealedHidden = 0;
   if (hidden === "only") all = all.filter((e) => !!e.hidden);
-  else if (hidden !== "include") all = all.filter((e) => !e.hidden);
+  else if (hidden !== "include") {
+    all = all.filter((e) => {
+      if (!e.hidden) return true;
+      if (e.sealed) sealedHidden++;
+      return false;
+    });
+  }
   if (type) all = all.filter((e) => e.kind === type);
   // Folder facet: undefined = everything, "root" = unfiled, else a fid. An entry whose
   // folder was deleted (dangling fid) reads as root everywhere.
@@ -314,10 +584,10 @@ function list({ type, model, source, q, rating, hidden, before, beforePath, limi
       : all.filter((e) => e.ts < bts);
   }
   const page = all.slice(0, Math.min(500, Math.max(1, Number(limit) || 60)));
-  return { items: page, total: all.length, hasMore: all.length > page.length };
+  return { items: page, total: all.length, hasMore: all.length > page.length, sealedLocked, sealedHidden };
 }
 
-function stats() {
+function stats(canSee = false) {
   load();
   let bytes = 0, images = 0, videos = 0, other = 0;
   // Which models are actually represented, for the gallery's model filter. Counted on the
@@ -325,7 +595,12 @@ function stats() {
   // the picker, and the list filter matches by that same prefix. Counting has to happen
   // here rather than in the browser — /list is paged, so a page never sees every model.
   const modelCount = new Map();
-  for (const e of entries.values()) {
+  let sealed = 0, owned = 0, ownedBytes = 0;
+  for (const rec of entries.values()) {
+    const e = rec.sealed ? (canSee ? view(rec) : null) || rec : rec;
+    // The chats' own files are not in the gallery's numbers (they are not on its grid).
+    if (e.ownerTab) { owned++; ownedBytes += e.bytes || 0; continue; }
+    if (rec.sealed) sealed++;
     bytes += e.bytes || 0;
     if (e.kind === "image") images++;
     else if (e.kind === "video") videos++;
@@ -340,14 +615,14 @@ function stats() {
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const d of ents) {
       if (d.isDirectory()) walk(path.join(dir, d.name));
-      else if (d.name.startsWith(".") && d.name.endsWith(".jpg")) {
+      else if (d.name.startsWith(".") && (d.name.endsWith(".jpg") || d.name.endsWith(".jpg.hkv"))) {
         try { thumbBytes += fs.statSync(path.join(dir, d.name)).size; } catch { /* raced */ }
       }
     }
   };
   walk(GALLERY_DIR);
   // Folder facet with zero-count folders included — an empty folder exists to be filled.
-  return { count: entries.size, bytes, images, videos, other, thumbBytes, tombstones: tombstoneCount, dir: GALLERY_DIR, models, folders: listFolders() };
+  return { count: entries.size - owned, sealed, bytes, images, videos, other, owned, ownedBytes, thumbBytes, tombstones: tombstoneCount, dir: GALLERY_DIR, models, folders: listFolders(canSee) };
 }
 
 // ---------------------------------------------------------------- delete
@@ -359,7 +634,7 @@ function thumbPathOf(id, variant) {
   const abs = absPathOf(id);
   if (!abs) return null;
   const suffix = variant && THUMB_VARIANTS[variant] ? `.${variant}` : "";
-  return path.join(path.dirname(abs), `.${path.basename(abs)}${suffix}.jpg`);
+  return path.join(path.dirname(abs), `.${path.basename(abs)}${suffix}.jpg${isSealedId(id) ? ".hkv" : ""}`);
 }
 
 // Everything derived from one entry. Deletion walks THIS, not a single hard-coded path —
@@ -381,7 +656,9 @@ function remove(ids) {
     }
     const gone = entries.get(id);
     if (gone?.contentHash) hashIndex.delete(gone.contentHash);
+    if (gone?.sealedHash) hashIndex.delete(gone.sealedHash);
     entries.delete(id);
+    sealedCache.delete(id);
     append({ op: "delete", path: id, ts: Date.now() });
     tombstoneCount++;
     removed++;
@@ -397,15 +674,8 @@ function remove(ids) {
 // Written the same way as everything else — append a fresh full record; the later
 // line wins at load time, and compact() collapses the history.
 function describe(id, desc) {
-  load();
-  const cur = entries.get(id);
-  if (!cur) return null;
   const text = String(desc == null ? "" : desc).trim().slice(0, 2000);
-  const next = { ...cur };
-  if (text) next.desc = text; else delete next.desc;
-  entries.set(id, next);
-  append(next);
-  return next;
+  return updateEntry(id, (next) => { if (text) next.desc = text; else delete next.desc; return next; });
 }
 
 // Manual score, 0–5 in half steps. UNRATED AND ZERO ARE DIFFERENT THINGS here: no field
@@ -416,16 +686,12 @@ function describe(id, desc) {
 // Written like every other edit — a fresh full record appended to the ledger, later line
 // wins. Re-rating the same file a dozen times costs a dozen short lines until compact().
 function rate(id, rating) {
-  load();
-  const cur = entries.get(id);
-  if (!cur) return null;
-  const next = { ...cur };
   const n = Number(rating);
-  if (rating == null || rating === "" || !Number.isFinite(n)) delete next.rating;
-  else next.rating = Math.max(0, Math.min(5, Math.round(n * 2) / 2));
-  entries.set(id, next);
-  append(next);
-  return next;
+  return updateEntry(id, (next) => {
+    if (rating == null || rating === "" || !Number.isFinite(n)) delete next.rating;
+    else next.rating = Math.max(0, Math.min(5, Math.round(n * 2) / 2));
+    return next;
+  });
 }
 
 // Hidden: out of the way without being gone. Same shape as a rating — a metadata-only
@@ -434,14 +700,7 @@ function rate(id, rating) {
 // deleted otherwise: an entry carrying `hidden: false` forever would be a lie about ever
 // having been hidden, and the filter reads truthiness anyway.
 function setHidden(id, hidden) {
-  load();
-  const cur = entries.get(id);
-  if (!cur) return null;
-  const next = { ...cur };
-  if (hidden) next.hidden = true; else delete next.hidden;
-  entries.set(id, next);
-  append(next);
-  return next;
+  return updateEntry(id, (next) => { if (hidden) next.hidden = true; else delete next.hidden; return next; });
 }
 
 // ---------------------------------------------------------------- virtual folders & display names
@@ -456,11 +715,12 @@ function cleanDisplayName(s) {
   return String(s == null ? "" : s).replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 120);
 }
 
-function listFolders() {
+function listFolders(canSee = false) {
   load();
   const count = new Map();
-  for (const e of entries.values()) {
-    if (e.folder && folders.has(e.folder)) count.set(e.folder, (count.get(e.folder) || 0) + 1);
+  for (const rec of entries.values()) {
+    const e = rec.sealed ? (canSee ? view(rec) : null) : rec;
+    if (e && !e.ownerTab && e.folder && folders.has(e.folder)) count.set(e.folder, (count.get(e.folder) || 0) + 1);
   }
   return [...folders.values()]
     .map((f) => ({ fid: f.fid, name: f.name, n: count.get(f.fid) || 0 }))
@@ -497,12 +757,12 @@ function deleteFolder(fid) {
   load();
   if (!folders.has(fid)) return null;
   let swept = 0;
-  for (const [id, e] of entries) {
-    if (e.folder !== fid) continue;
-    const next = { ...e };
-    delete next.folder;
-    entries.set(id, next);
-    append(next);
+  for (const [id, rec] of entries) {
+    // A sealed entry's folder is inside its sealed metadata. Locked → it keeps pointing at
+    // the deleted fid, which already reads as "no folder" everywhere.
+    const e = rec.sealed ? view(rec) : rec;
+    if (!e || e.folder !== fid) continue;
+    updateEntry(id, (next) => { delete next.folder; return next; });
     swept++;
   }
   folders.delete(fid);
@@ -517,37 +777,21 @@ function setFolder(ids, fid) {
   if (fid != null && !folders.has(fid)) return { error: "no such folder" };
   let moved = 0;
   for (const id of ids || []) {
-    const cur = entries.get(id);
+    const cur = entries.get(id) && view(entries.get(id));
     if (!cur) continue;
     if ((cur.folder || null) === (fid || null)) { moved++; continue; }
-    const next = { ...cur };
-    if (fid) next.folder = fid; else delete next.folder;
-    entries.set(id, next);
-    append(next);
+    updateEntry(id, (next) => { if (fid) next.folder = fid; else delete next.folder; return next; });
     moved++;
   }
   return { moved };
 }
 
 function setDisplayName(id, name) {
-  load();
-  const cur = entries.get(id);
-  if (!cur) return null;
   const clean = cleanDisplayName(name);
-  const next = { ...cur };
-  if (clean) next.displayName = clean; else delete next.displayName;
-  entries.set(id, next);
-  append(next);
-  return next;
+  return updateEntry(id, (next) => { if (clean) next.displayName = clean; else delete next.displayName; return next; });
 }
 
 // ---------------------------------------------------------------- backfill
-
-let ffprobePath;   // undefined = unprobed, null = absent, string = path
-function ffprobe() {
-  if (ffprobePath !== undefined) return Promise.resolve(ffprobePath);
-  return findCommand("ffprobe").then((p) => (ffprobePath = p));
-}
 
 // What an entry SHOULD know about itself. Pixel size for everything; a clip also has a
 // frame rate and a length. Anything missing is what backfill goes looking for.
@@ -569,7 +813,7 @@ function missingSpecs(e) {
 // Returns {} when ffprobe is absent or the file is unreadable; callers treat that as
 // "still unknown", never as an error.
 async function probeSpecs(absPath) {
-  const bin = await ffprobe();
+  const bin = findTool("ffprobe");
   if (!bin) return {};
   const out = await new Promise((resolve) => {
     execFile(bin, ["-v", "error", "-select_streams", "v:0",
@@ -608,20 +852,37 @@ async function probeSpecs(absPath) {
 // unchanged when nothing was missing, or when ffprobe could not tell us anything.
 async function backfill(id) {
   load();
-  const cur = entries.get(id);
+  const cur = view(entries.get(id));
   if (!cur) return null;
   const want = missingSpecs(cur);
   if (!want.length) return cur;
-  const abs = path.join(GALLERY_DIR, cur.path);
   let specs = {};
-  try { if (fs.statSync(abs).isFile()) specs = await probeSpecs(abs); } catch { /* gone → nothing to learn */ }
+  try {
+    await withPlainFile(id, async (abs) => { if (fs.statSync(abs).isFile()) specs = await probeSpecs(abs); });
+  } catch { /* gone → nothing to learn */ }
   const found = want.filter((k) => specs[k]);
   if (!found.length) return cur;
-  const next = { ...cur };
-  for (const k of found) next[k] = specs[k];
-  entries.set(id, next);
-  append(next);
-  return next;
+  return updateEntry(id, (next) => { for (const k of found) next[k] = specs[k]; return next; });
+}
+
+// Run `fn` on a real file holding the item's bytes. A plain item: the file itself. A
+// sealed one: a decrypted copy in the vault's temp area (excluded from backups, swept on
+// lock), removed as soon as `fn` settles. Tools like ffmpeg/ffprobe need a seekable file.
+async function withPlainFile(id, fn) {
+  const abs = absPathOf(id);
+  if (!abs) throw new Error("bad id");
+  if (!isSealedId(id)) return fn(abs);
+  const tmp = path.join(vault.tmpDir(), `${crypto.randomBytes(8).toString("hex")}${path.extname(abs)}`);
+  fs.writeFileSync(tmp, vault.readSealed(abs, mediaCtx(id)), { mode: 0o600 });
+  try { return await fn(tmp); }
+  finally { try { fs.unlinkSync(tmp); } catch { /* already gone */ } }
+}
+
+/** The item's bytes (decrypted when sealed). */
+function readMedia(id) {
+  const abs = absPathOf(id);
+  if (!abs) throw new Error("bad id");
+  return isSealedId(id) ? vault.readSealed(abs, mediaCtx(id)) : fs.readFileSync(abs);
 }
 
 // Rewrite the ledger without tombstones/orphans. The one place a full rewrite is
@@ -630,6 +891,7 @@ function compact() {
   load();
   ensureDir(GALLERY_DIR);
   const tmp = `${INDEX_FILE}.tmp-${process.pid}`;
+  // Records, not views: a sealed entry is carried over as its sealed line untouched.
   const live = [...entries.values()].filter((e) => {
     const abs = absPathOf(e.path);
     return abs && fs.existsSync(abs);
@@ -733,13 +995,233 @@ function archiveRefs() {
   return out;
 }
 
-// ---------------------------------------------------------------- thumbnails
-
-let ffmpegPath;   // undefined = unprobed, null = absent, string = path
-function ffmpeg() {
-  if (ffmpegPath !== undefined) return Promise.resolve(ffmpegPath);
-  return findCommand("ffmpeg").then((p) => (ffmpegPath = p));
+// Repoint archived conversations from old ids to new ones ({ old: new }), after
+// sealExisting. Only the archives the inverted index says hold an old id are opened.
+// The file keeps its mtime — repointing a picture does not make an old conversation
+// new — so its entry in the reference cache is dropped by hand instead, or the next
+// lookup would trust the stale hits. Returns how many archive files changed.
+function rewriteArchiveRefs(map) {
+  let archive;
+  try { archive = require("./archive"); } catch { return 0; }
+  const refs = archiveRefs();
+  const files = new Set();
+  for (const id of Object.keys(map)) for (const r of refs[id] || []) files.add(r.archive);
+  let changed = 0;
+  for (const filename of files) {
+    const abs = path.join(config.ARCHIVES_DIR, filename);
+    try {
+      const st = fs.statSync(abs);
+      const data = JSON.parse(archive.readArchiveFile(abs));
+      let n = 0;
+      for (const msg of data.messages || []) n += repointMessage(msg, map);
+      if (!n) continue;
+      const tmp = `${abs}.tmp-${process.pid}`;
+      fs.writeFileSync(tmp, archive.encodeArchive(abs, data));
+      fs.utimesSync(tmp, st.atime, st.mtime);
+      fs.renameSync(tmp, abs);
+      changed++;
+    } catch (e) {
+      console.warn(`[gallery] could not repoint ${filename}: ${e.message}`);
+    }
+  }
+  if (files.size) {
+    const cache = loadRefsCache();
+    for (const f of files) delete cache[f];
+    try { fs.writeFileSync(REFS_CACHE, JSON.stringify(cache)); } catch { /* derived; rebuilt on demand */ }
+  }
+  return changed;
 }
+
+// Same per-segment encoding as the browser's galleryUrl: the month folder stays a path.
+const refUrl = (prefix, id) => prefix + String(id).split("/").map(encodeURIComponent).join("/");
+
+// Rewrite one message's media slots in place. Returns how many values changed.
+function repointMessage(msg, map) {
+  let n = 0;
+  const swap = (s) => {
+    if (typeof s !== "string") return s;
+    const prefix = REF_PREFIXES.find((p) => s.startsWith(p));
+    if (!prefix) return s;
+    const q = s.indexOf("?");
+    let id;
+    try { id = decodeURIComponent(q < 0 ? s.slice(prefix.length) : s.slice(prefix.length, q)); } catch { return s; }
+    const to = map[id];
+    if (!to) return s;
+    n++;
+    return refUrl(prefix, to) + (q < 0 ? "" : s.slice(q));
+  };
+  for (const f of REF_FIELDS) {
+    const v = msg[f];
+    if (Array.isArray(v)) msg[f] = v.map(swap);
+    else if (typeof v === "string") msg[f] = swap(v);
+  }
+  return n;
+}
+
+// ---------------------------------------------------------------- chat-owned items
+//
+// A conversation can take a picture or clip for itself (the 📎 on a bubble): the entry
+// gets `ownerTab` — the tab's id — and from then on it belongs to that chat, not to the
+// gallery. It is not listed or counted, upload dedup never hands it to another chat, and
+// it is deleted once its chat lets go of it (releaseOwned: the tab closed, or the last
+// bubble showing it removed) — unless an archive still holds it.
+//
+// Claiming moves nothing when the chat is the file's only user: the entry is relabelled
+// in place, so every reference keeps working and handing it back is one field. When the
+// file is used elsewhere too, the gallery keeps it for them and the chat gets a copy
+// (`copiedFrom` names the original), filed under chat/<month>/ with the SAME file name —
+// the name is what the model reads in the conversation's manifest, and it must not change
+// under a conversation that is still going on.
+//
+// "Used elsewhere" is the browser's question to answer (the open conversations live
+// there) and it says so with `copy`. Archives are checked here, at release.
+const CHAT_ROOT = "chat";
+const httpError = (status, message, extra) => Object.assign(new Error(message), { status, ...extra });
+
+// Take a dedup mapping back when it points at this entry.
+function unindex(rec, id) {
+  for (const h of [rec.contentHash, rec.sealedHash]) if (h && hashIndex.get(h) === id) hashIndex.delete(h);
+}
+
+function claimForChat(id, tab, { copy = false } = {}) {
+  load();
+  tab = String(tab || "");
+  if (!tab) throw httpError(400, "no tab");
+  const rec = entries.get(id);
+  if (!rec) throw httpError(404, "not in gallery");
+  const cur = view(rec);
+  if (!cur) throw httpError(423, "vault locked", { locked: true });
+  const abs = absPathOf(id);
+  if (!abs || !fs.existsSync(abs)) throw httpError(404, "file missing");
+  if (cur.ownerTab === tab) return { id, copied: false, entry: cur };
+  if (!copy) {
+    const next = updateEntry(id, (n) => { n.ownerTab = tab; return n; });
+    unindex(rec, id);
+    return { id, copied: false, entry: next };
+  }
+  // Everything the original says about itself comes along (prompt, rating, description …)
+  // except what belongs to the file on disk.
+  const fields = { ...cur, ownerTab: tab, copiedFrom: id };
+  for (const k of ["path", "bytes", "sealed", "sealedHash", "contentHash", "deduped", "enc", "formerIds"]) delete fields[k];
+  const when = new Date(cur.ts || Date.now());
+  const ext = path.extname(abs).slice(1);
+  let to;
+  if (rec.sealed) {
+    const rel = `${SEALED_ROOT}/${CHAT_ROOT}/${monthOf(when)}`;
+    to = writeSealedItem(readMedia(id), fields, ext.toLowerCase() || extFor(cur.mime, cur.kind), undefined,
+                         { rel, name: path.basename(abs) }).path;
+  } else {
+    const rel = `${CHAT_ROOT}/${monthOf(when)}`;
+    const dirAbs = path.join(GALLERY_DIR, rel);
+    ensureDir(dirAbs);
+    const { name, id: newId } = uniquePath(dirAbs, rel, path.basename(abs, path.extname(abs)), ext || extFor(cur.mime, cur.kind));
+    const dest = path.join(dirAbs, name);
+    const tmp = `${dest}.tmp-${process.pid}`;
+    // A clone where the filesystem can (APFS): a multi-GB clip then costs nothing until
+    // one side changes, and neither ever does.
+    fs.copyFileSync(abs, tmp, fs.constants.COPYFILE_FICLONE);
+    fs.renameSync(tmp, dest);
+    try { fs.utimesSync(dest, when, when); } catch { /* cosmetic only */ }
+    const entry = { ...fields, path: newId, bytes: fs.statSync(dest).size };
+    for (const k of Object.keys(entry)) if (entry[k] === undefined) delete entry[k];
+    entries.set(newId, entry);
+    append(entry);
+    to = newId;
+  }
+  copyThumbs(id, to);
+  return { id: to, copied: true, entry: view(entries.get(to)) };
+}
+
+// Thumbnails come across rather than being made again: some were made by a browser (no
+// ffmpeg here, or a 3D model) and cannot be made again on demand.
+function copyThumbs(from, to) {
+  for (const variant of ["", ...Object.keys(THUMB_VARIANTS)]) {
+    const src = thumbPathOf(from, variant);
+    const dest = thumbPathOf(to, variant);
+    if (!src || !dest || !fs.existsSync(src)) continue;
+    try {
+      if (isSealedId(from)) vault.writeSealed(dest, vault.readSealed(src, thumbCtx(from, variant)), thumbCtx(to, variant), { keepPrev: false });
+      else fs.copyFileSync(src, dest);
+    } catch (e) { console.warn(`[gallery] thumbnail of ${from} not carried over: ${e.message}`); }
+  }
+}
+
+// Give a chat's file back to the gallery. A COPY whose original is still in the gallery
+// is folded back into it instead — otherwise the grid would show the same picture twice —
+// which means repointing: the archives here, the open conversations by the browser from
+// the returned map. Returns { id, map } with `id` the file the chat now points at.
+function returnToGallery(id) {
+  load();
+  const rec = entries.get(id);
+  if (!rec) throw httpError(404, "not in gallery");
+  const cur = view(rec);
+  if (!cur) throw httpError(423, "vault locked", { locked: true });
+  if (!cur.ownerTab) return { id, map: {} };
+  const orig = cur.copiedFrom && entries.get(cur.copiedFrom) ? view(entries.get(cur.copiedFrom)) : null;
+  const origAbs = orig && absPathOf(orig.path);
+  if (orig && !orig.ownerTab && origAbs && fs.existsSync(origAbs)) {
+    const map = { [id]: orig.path };
+    rewriteArchiveRefs(map);
+    remove([id]);
+    return { id: orig.path, map };
+  }
+  updateEntry(id, (n) => { delete n.ownerTab; delete n.copiedFrom; return n; });
+  // A dedup target again — unless another file has taken that place in the meantime.
+  for (const h of [rec.contentHash, rec.sealedHash]) if (h && !hashIndex.has(h)) hashIndex.set(h, id);
+  return { id, map: {} };
+}
+
+// Delete the chat-owned files among `ids` that nothing holds any more. The browser has
+// already checked the conversations open in it (only it can), so what is left to check is
+// the archives. Anything not chat-owned is left alone whatever the caller says — this is
+// not a second delete endpoint. `owner` narrows it to one chat's files, for a browser that
+// cannot see every conversation (a locked encrypted one could hold anything).
+function releaseOwned(ids, { owner } = {}) {
+  load();
+  const refs = archiveRefs();
+  const gone = [];
+  for (const id of new Set((ids || []).map(String))) {
+    const rec = entries.get(id);
+    const e = rec && view(rec);
+    if (!e || !e.ownerTab) continue;
+    if (owner && e.ownerTab !== owner) continue;
+    if (refs[id]?.length) continue;
+    gone.push(id);
+  }
+  remove(gone);
+  return gone;
+}
+
+// One chat's own files, each with whether an archive holds it — i.e. what closing the
+// chat would delete (the ones no archive holds and no other open chat shows).
+function ownedBy(tab, canSee = vault.isUnlocked()) {
+  load();
+  const out = [];
+  for (const rec of entries.values()) {
+    const e = rec.sealed ? (canSee ? view(rec) : null) : rec;
+    if (e && e.ownerTab === tab) out.push({ id: e.path, kind: e.kind, bytes: e.bytes });
+  }
+  if (out.length) {
+    const refs = archiveRefs();
+    for (const o of out) o.archived = !!refs[o.id]?.length;
+  }
+  return out;
+}
+
+// The chat's own file holding exactly these bytes, if it has one. Compared byte for byte
+// rather than hashed: a render never had a content hash, and only a same-size file can
+// match — which is hardly ever more than one.
+function ownedTwin(buf, tab, sealed) {
+  for (const rec of entries.values()) {
+    if (rec.bytes !== buf.length || !!rec.sealed !== sealed) continue;
+    const v = view(rec);
+    if (!v || v.ownerTab !== tab) continue;
+    try { if (readMedia(rec.path).equals(buf)) return v; } catch { /* file gone */ }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- thumbnails
 
 const THUMB_EDGE = 360;
 const SCALE_FILTER = `scale='if(gt(iw,ih),${THUMB_EDGE},-2)':'if(gt(iw,ih),-2,${THUMB_EDGE})'`;
@@ -802,16 +1284,27 @@ async function makeThumb(id) {
   const out = thumbPathOf(id);
   if (!entry || !abs || !out || !fs.existsSync(abs)) return false;
   if (entry.kind === "mesh" || entry.kind === "audio") return false;   // nothing to draw
-  const bin = await ffmpeg();
+  const bin = findTool("ffmpeg");
   if (!bin) return false;
-  const tmp = `${out}.tmp-${process.pid}.jpg`;
+  const sealed = isSealedId(id);
+  // A sealed item's thumbnail is rendered in the vault's temp area and sealed into place.
+  const tmp = sealed ? path.join(vault.tmpDir(), `${crypto.randomBytes(8).toString("hex")}.jpg`) : `${out}.tmp-${process.pid}.jpg`;
   const common = ["-frames:v", "1", "-vf", SCALE_FILTER, "-q:v", "5", "-y", tmp];
-  let ok = entry.kind === "video"
-    ? await runFfmpeg(bin, ["-ss", "0.5", "-i", abs, ...common])
-    : await runFfmpeg(bin, ["-i", abs, ...common]);
-  if (!ok && entry.kind === "video") ok = await runFfmpeg(bin, ["-i", abs, ...common]);  // clip shorter than 0.5s
+  let ok = false;
+  try {
+    ok = await withPlainFile(id, async (src) => {
+      let r = entry.kind === "video"
+        ? await runFfmpeg(bin, ["-ss", "0.5", "-i", src, ...common])
+        : await runFfmpeg(bin, ["-i", src, ...common]);
+      if (!r && entry.kind === "video") r = await runFfmpeg(bin, ["-i", src, ...common]);  // clip shorter than 0.5s
+      return r;
+    });
+  } catch { ok = false; }
   if (!ok) { try { fs.unlinkSync(tmp); } catch {} return false; }
-  try { fs.renameSync(tmp, out); } catch { return false; }
+  try {
+    if (sealed) { vault.writeSealed(out, fs.readFileSync(tmp), thumbCtx(id, ""), { keepPrev: false }); fs.unlinkSync(tmp); }
+    else fs.renameSync(tmp, out);
+  } catch { try { fs.unlinkSync(tmp); } catch {} return false; }
   return true;
 }
 
@@ -820,21 +1313,32 @@ async function makeThumb(id) {
 // the 360px picture already on disk holds every pixel this needs.
 async function makeThumbVariant(id, variant) {
   const box = THUMB_VARIANTS[variant];
-  const src = thumbPathOf(id);
+  const srcThumb = thumbPathOf(id);
   const out = thumbPathOf(id, variant);
-  if (!box || !src || !out) return false;
-  if (!fs.existsSync(src) && !(await makeThumb(id))) return false;
-  const bin = await ffmpeg();
+  if (!box || !srcThumb || !out) return false;
+  if (!fs.existsSync(srcThumb) && !(await makeThumb(id))) return false;
+  const bin = findTool("ffmpeg");
   if (!bin) return false;
-  const tmp = `${out}.tmp-${process.pid}.jpg`;
-  const run = (vf) => runFfmpeg(bin, ["-i", src, "-frames:v", "1", "-vf", vf, ...SWS_FLAGS, "-q:v", "5", "-y", tmp]);
-  // A cut-down ffmpeg build may not carry `unsharp`. A soft thumbnail beats no thumbnail,
-  // so a failed chain is retried with the scaling alone rather than giving up.
-  let ok = await run(`${coverFilter(box)},${SHARPEN}`);
-  if (!ok) ok = await run(coverFilter(box));
-  if (!ok) { try { fs.unlinkSync(tmp); } catch {} return false; }
-  try { fs.renameSync(tmp, out); } catch { return false; }
-  return true;
+  const sealed = isSealedId(id);
+  const scratch = sealed ? path.join(vault.tmpDir(), crypto.randomBytes(8).toString("hex")) : null;
+  const src = sealed ? `${scratch}-src.jpg` : srcThumb;
+  const tmp = sealed ? `${scratch}-out.jpg` : `${out}.tmp-${process.pid}.jpg`;
+  try {
+    if (sealed) fs.writeFileSync(src, vault.readSealed(srcThumb, thumbCtx(id, "")), { mode: 0o600 });
+    const run = (vf) => runFfmpeg(bin, ["-i", src, "-frames:v", "1", "-vf", vf, ...SWS_FLAGS, "-q:v", "5", "-y", tmp]);
+    // A cut-down ffmpeg build may not carry `unsharp`. A soft thumbnail beats no thumbnail,
+    // so a failed chain is retried with the scaling alone rather than giving up.
+    let ok = await run(`${coverFilter(box)},${SHARPEN}`);
+    if (!ok) ok = await run(coverFilter(box));
+    if (!ok) return false;
+    if (sealed) vault.writeSealed(out, fs.readFileSync(tmp), thumbCtx(id, variant), { keepPrev: false });
+    else fs.renameSync(tmp, out);
+    return true;
+  } catch { return false; }
+  finally {
+    for (const f of sealed ? [src, tmp] : []) { try { fs.unlinkSync(f); } catch { /* none */ } }
+    if (!sealed) { try { fs.unlinkSync(tmp); } catch { /* renamed */ } }
+  }
 }
 
 // ---------------------------------------------------------------- HTTP handlers
@@ -844,16 +1348,27 @@ function idFromUrl(url, prefix) {
   return raw.replace(/^\/+/, "");
 }
 
+// A request touching sealed items needs an unlocked session. Answers 423 and returns
+// true when it must stop here.
+function deniedSealed(req, res, ids) {
+  if (!(ids || []).some(isSealedId) || vault.sessionOf(req)) return false;
+  sendJson(res, 423, { error: "vault locked", locked: true });
+  return true;
+}
+
 function handleList(req, res) {
   try {
     const u = new URL(req.url, "http://127.0.0.1");
+    res.setHeader("Cache-Control", "no-store");
     sendJson(res, 200, list({
+      canSee: !!vault.sessionOf(req),
       type: u.searchParams.get("type") || undefined,
       model: u.searchParams.get("model") || undefined,
       source: u.searchParams.get("source") || undefined,
       q: u.searchParams.get("q") || undefined,
       rating: u.searchParams.get("rating") || undefined,
       hidden: u.searchParams.get("hidden") || undefined,
+      owned: u.searchParams.get("owned") || undefined,
       before: u.searchParams.get("before") || undefined,
       beforePath: u.searchParams.get("beforePath") || undefined,
       limit: u.searchParams.get("limit") || undefined,
@@ -868,20 +1383,40 @@ function handleList(req, res) {
 function handleEntry(req, res) {
   try {
     const u = new URL(req.url, "http://127.0.0.1");
-    const e = get(u.searchParams.get("id") || "");
+    const id = u.searchParams.get("id") || "";
+    if (deniedSealed(req, res, [id])) return;
+    let e = get(id, true);
+    if (!e && vault.sessionOf(req)) { const to = forwardOf(id); if (to) e = get(to, true); }
     if (!e) { sendJson(res, 404, { error: "not in gallery" }); return; }
+    if (e.sealed) res.setHeader("Cache-Control", "no-store");
     sendJson(res, 200, e);
   } catch (e) { sendJson(res, 500, { error: e.message }); }
 }
 
+// A former plain id that has been encrypted since (sealExisting): send the caller to where
+// it lives now. Only a session that can read the sealed item learns that it exists —
+// anyone else gets the ordinary 404.
+function forwarded(req, res, prefix, id) {
+  if (!vault.sessionOf(req)) return false;
+  const to = forwardOf(id);
+  if (!to) return false;
+  const q = req.url.indexOf("?");
+  res.writeHead(307, { Location: refUrl(prefix, to) + (q < 0 ? "" : req.url.slice(q)), "Cache-Control": "no-store" });
+  res.end();
+  return true;
+}
+
 function handleFile(req, res) {
   const id = idFromUrl(req.url, "/api/gallery/file/");
-  const entry = get(id);
+  if (deniedSealed(req, res, [id])) return;
+  const entry = get(id, true);
   const abs = entry && absPathOf(id);
   if (!entry || !abs || !fs.existsSync(abs)) {
+    if (!entry && forwarded(req, res, "/api/gallery/file/", id)) return;
     sendJson(res, 404, { error: "not in gallery" });
     return;
   }
+  if (entry.sealed) { serveSealed(req, res, abs, entry, mediaCtx(id)); return; }
   const total = fs.statSync(abs).size;
   const headers = {
     "Content-Type": entry.mime || "application/octet-stream",
@@ -918,13 +1453,63 @@ function handleFile(req, res) {
   fs.createReadStream(abs).pipe(res);
 }
 
+// A sealed file, decrypted on the way out. Ranges are honoured on the PLAIN bytes and
+// only the 64 KiB chunks a range touches are decrypted, so scrubbing a long clip costs
+// what it costs for a plain one. Never cached: not by the browser, not anywhere.
+async function serveSealed(req, res, abs, entry, ctx) {
+  let fd = null, key = null;
+  try {
+    fd = fs.openSync(abs, "r");
+    const sealedTotal = fs.fstatSync(fd).size;
+    const header = Buffer.alloc(vc.HEADER_LEN);
+    fs.readSync(fd, header, 0, vc.HEADER_LEN, 0);
+    const parsed = vc.parseHeader(header);
+    key = vault.fileKeyFor(header, ctx);
+    const total = vc.plainSize(sealedTotal);
+    const headers = { "Content-Type": entry.mime || "application/octet-stream", "Cache-Control": "no-store", "Accept-Ranges": "bytes" };
+    let start = 0, end = total - 1, status = 200;
+    const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers?.range || ""));
+    if (m && (m[1] || m[2])) {
+      start = m[1] ? parseInt(m[1], 10) : total - parseInt(m[2], 10);
+      end = m[1] && m[2] ? parseInt(m[2], 10) : total - 1;
+      if (start < 0) start = 0;
+      if (end > total - 1) end = total - 1;
+      if (start > end || start >= total) { res.writeHead(416, { "Content-Range": `bytes */${total}` }); res.end(); return; }
+      status = 206;
+      headers["Content-Range"] = `bytes ${start}-${end}/${total}`;
+    }
+    headers["Content-Length"] = total === 0 ? 0 : end - start + 1;
+    res.writeHead(status, headers);
+    if (total === 0) { res.end(); return; }
+    let closed = false;
+    res.on("close", () => { closed = true; });
+    for (let pos = start; pos <= end && !closed;) {
+      const chunkEnd = Math.min(end, (Math.floor(pos / vc.CHUNK) + 1) * vc.CHUNK - 1);
+      const buf = vc.readRange(fd, sealedTotal, key, parsed, pos, chunkEnd);
+      pos = chunkEnd + 1;
+      if (!res.write(buf)) await new Promise((r) => { res.once("drain", r); res.once("close", r); });
+    }
+    res.end();
+  } catch (e) {
+    if (!res.headersSent) sendJson(res, e.status || 500, { error: e.message, ...(e.locked ? { locked: true } : {}) });
+    else res.destroy();
+  } finally {
+    if (key) key.fill(0);
+    if (fd != null) { try { fs.closeSync(fd); } catch { /* closed */ } }
+  }
+}
+
 // Thumbnail contract, uniform for every media type so the grid is just <img>:
 //   cached thumb → it; else generate (ffmpeg) → it; else an image → the original;
 //   else 404, which tells the browser to make one and POST it back.
 async function handleThumb(req, res) {
   const id = idFromUrl(req.url, "/api/gallery/thumb/");
-  const entry = get(id);
-  if (!entry) { sendJson(res, 404, { error: "not in gallery" }); return; }
+  if (deniedSealed(req, res, [id])) return;
+  const entry = get(id, true);
+  if (!entry) {
+    if (!forwarded(req, res, "/api/gallery/thumb/", id)) sendJson(res, 404, { error: "not in gallery" });
+    return;
+  }
   // ?s=<variant> asks for a smaller rendition. An ALLOWLIST, not a size: honouring
   // arbitrary dimensions would turn this into an open resampling service, one that fills
   // the gallery with derived files nothing ever deletes.
@@ -939,6 +1524,14 @@ async function handleThumb(req, res) {
     if (!fs.existsSync(th)) th = thumbPathOf(id);
   }
   if (th && !fs.existsSync(th)) { try { await makeThumb(id); } catch { /* fall through */ } }
+  if (th && fs.existsSync(th) && entry.sealed) {
+    let jpg;
+    try { jpg = vault.readSealed(th, thumbCtx(id, th === thumbPathOf(id) ? "" : variant)); }
+    catch (e) { sendJson(res, e.status || 500, { error: e.message }); return; }
+    res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": jpg.length, "Cache-Control": "no-store" });
+    res.end(jpg);
+    return;
+  }
   if (th && fs.existsSync(th)) {
     res.writeHead(200, {
       "Content-Type": "image/jpeg",
@@ -948,7 +1541,7 @@ async function handleThumb(req, res) {
     fs.createReadStream(th).pipe(res);
     return;
   }
-  if (entry.kind === "image") { handleFile({ url: `/api/gallery/file/${encodeURIComponent(id)}` }, res); return; }
+  if (entry.kind === "image") { handleFile({ url: `/api/gallery/file/${encodeURIComponent(id)}`, headers: req.headers }, res); return; }
   sendJson(res, 404, { error: "no thumbnail" });
 }
 
@@ -958,10 +1551,12 @@ async function handlePutThumb(req, res) {
   try {
     const body = await readBody(req);
     const id = String(body.id || "");
-    if (!get(id)) { sendJson(res, 404, { error: "not in gallery" }); return; }
+    if (deniedSealed(req, res, [id])) return;
+    if (!get(id, true)) { sendJson(res, 404, { error: "not in gallery" }); return; }
     const th = thumbPathOf(id);
     const buf = Buffer.from(String(body.jpeg || "").replace(/^data:[^,]+,/, ""), "base64");
     if (!th || !buf.length) { sendJson(res, 400, { error: "bad thumbnail" }); return; }
+    if (isSealedId(id)) { vault.writeSealed(th, buf, thumbCtx(id, ""), { keepPrev: false }); sendJson(res, 200, { ok: true }); return; }
     const tmp = `${th}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, buf);
     fs.renameSync(tmp, th);
@@ -972,6 +1567,7 @@ async function handlePutThumb(req, res) {
 async function handleDescribe(req, res) {
   try {
     const body = await readBody(req);
+    if (deniedSealed(req, res, [String(body.id || "")])) return;
     const e = describe(String(body.id || ""), body.desc);
     if (!e) { sendJson(res, 404, { error: "not in gallery" }); return; }
     sendJson(res, 200, { ok: true, desc: e.desc || "" });
@@ -983,6 +1579,7 @@ async function handleDescribe(req, res) {
 async function handleRate(req, res) {
   try {
     const body = await readBody(req);
+    if (deniedSealed(req, res, [String(body.id || "")])) return;
     const e = rate(String(body.id || ""), body.rating);
     if (!e) { sendJson(res, 404, { error: "not in gallery" }); return; }
     sendJson(res, 200, { ok: true, rating: e.rating ?? null });
@@ -995,6 +1592,7 @@ async function handleHide(req, res) {
   try {
     const body = await readBody(req);
     const ids = Array.isArray(body.ids) ? body.ids : [String(body.id || "")];
+    if (deniedSealed(req, res, ids)) return;
     const on = !!body.hidden;
     let n = 0;
     for (const id of ids) { if (setHidden(String(id), on)) n++; }
@@ -1007,6 +1605,7 @@ async function handleHide(req, res) {
 async function handleRename(req, res) {
   try {
     const body = await readBody(req);
+    if (deniedSealed(req, res, [String(body.id || "")])) return;
     const e = setDisplayName(String(body.id || ""), body.name);
     if (!e) { sendJson(res, 404, { error: "not in gallery" }); return; }
     sendJson(res, 200, { ok: true, displayName: e.displayName || "" });
@@ -1017,6 +1616,7 @@ async function handleRename(req, res) {
 async function handleMove(req, res) {
   try {
     const body = await readBody(req);
+    if (deniedSealed(req, res, body.ids || [])) return;
     const r = setFolder(body.ids || [], body.folder ?? null);
     if (r.error) { sendJson(res, 400, r); return; }
     sendJson(res, 200, { ok: true, ...r });
@@ -1057,6 +1657,7 @@ async function handleFolderDelete(req, res) {
 async function handleProbe(req, res) {
   try {
     const body = await readBody(req);
+    if (deniedSealed(req, res, [String(body.id || "")])) return;
     const e = await backfill(String(body.id || ""));
     if (!e) { sendJson(res, 404, { error: "not in gallery" }); return; }
     sendJson(res, 200, { ok: true, entry: e });
@@ -1066,12 +1667,99 @@ async function handleProbe(req, res) {
 async function handleDelete(req, res) {
   try {
     const body = await readBody(req);
+    if (deniedSealed(req, res, body.ids || [])) return;
     sendJson(res, 200, remove(body.ids || []));
   } catch (e) { sendJson(res, 500, { error: e.message }); }
 }
 
+// { ids } — encrypt items already in the gallery. Needs an unlocked session: the result
+// must be readable by whoever asked, and the dedup key exists only while unlocked.
+// Answers { map: { old: new }, failed: [{ id, error }], archives } — the browser
+// repoints its own conversations from `map`; archives are repointed here.
+async function handleSeal(req, res) {
+  try {
+    const body = await readBody(req);
+    if (!vault.requireSession(req, res)) return;
+    const ids = [...new Set((Array.isArray(body.ids) ? body.ids : []).map(String))];
+    const map = {};
+    const failed = [];
+    for (const id of ids) {
+      // One item at a time, yielding in between: a long clip is read, encrypted and
+      // written in one go, and a batch of them must not hold every other request up.
+      await new Promise((r) => setImmediate(r));
+      try { const to = sealExisting(id); if (to) map[id] = to; }
+      catch (e) { failed.push({ id, error: e.message }); }
+    }
+    let archives = 0;
+    if (Object.keys(map).length) {
+      archives = rewriteArchiveRefs(map);
+      // The ledger is append-only: the plain lines (prompt, model, original file name)
+      // are still in it until it is rewritten.
+      compact();
+      // …and the browser may still hold the plain bytes in its HTTP cache (a file is
+      // cacheable for a day, a thumbnail for a week).
+      res.setHeader("Clear-Site-Data", "\"cache\"");
+    }
+    sendJson(res, 200, { ok: true, map, failed, archives });
+  } catch (e) { sendJson(res, 500, { error: e.message }); }
+}
+
+const sendError = (res, e) => sendJson(res, e.status || 500, { error: e.message, ...(e.locked ? { locked: true } : {}) });
+
+// { id, tab, copy } — chat `tab` takes the file for itself; with `copy` it gets a copy of
+// its own (the file is used elsewhere too). → { id, copied, entry }, `id` being the
+// copy's when there is one.
+async function handleClaim(req, res) {
+  try {
+    const body = await readBody(req);
+    const id = String(body.id || "");
+    if (deniedSealed(req, res, [id])) return;
+    sendJson(res, 200, { ok: true, ...claimForChat(id, body.tab, { copy: !!body.copy }) });
+  } catch (e) { sendError(res, e); }
+}
+
+// { id | ids } — back to the gallery. → { ids, map }: `ids` are what the chats point at
+// now, `map` ({ old: new }) the references the browser has to repoint.
+async function handleUnclaim(req, res) {
+  try {
+    const body = await readBody(req);
+    const ids = (Array.isArray(body.ids) ? body.ids : [body.id]).map((x) => String(x || "")).filter(Boolean);
+    if (deniedSealed(req, res, ids)) return;
+    const map = {};
+    const out = [];
+    for (const id of ids) {
+      const r = returnToGallery(id);
+      Object.assign(map, r.map);
+      out.push(r.id);
+    }
+    sendJson(res, 200, { ok: true, ids: out, map });
+  } catch (e) { sendError(res, e); }
+}
+
+// GET ?tab= — that chat's own files.
+function handleOwned(req, res) {
+  try {
+    const tab = new URL(req.url, "http://127.0.0.1").searchParams.get("tab") || "";
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 200, { items: tab ? ownedBy(tab, !!vault.sessionOf(req)) : [] });
+  } catch (e) { sendError(res, e); }
+}
+
+// { ids, owner? } — a chat let go of these (closed, or its bubbles removed): delete the
+// chat-owned ones nothing holds any more. Encrypted ones only for an unlocked session;
+// without one they are skipped rather than failing the rest. → { removed }
+async function handleRelease(req, res) {
+  try {
+    const body = await readBody(req);
+    const see = !!vault.sessionOf(req);
+    const ids = (Array.isArray(body.ids) ? body.ids : []).map(String).filter((id) => see || !isSealedId(id));
+    const removed = releaseOwned(ids, { owner: body.owner ? String(body.owner) : undefined });
+    sendJson(res, 200, { ok: true, removed });
+  } catch (e) { sendError(res, e); }
+}
+
 function handleStats(req, res) {
-  try { sendJson(res, 200, stats()); } catch (e) { sendJson(res, 500, { error: e.message }); }
+  try { sendJson(res, 200, stats(!!vault.sessionOf(req))); } catch (e) { sendJson(res, 500, { error: e.message }); }
 }
 
 function handleRefs(req, res) {
@@ -1088,6 +1776,8 @@ async function handleCompact(req, res) {
 function handleReveal(req, res) {
   readBody(req).then((body) => {
     const id = String(body.id || "");
+    // A sealed file in Finder is ciphertext — nothing to show, and the folder is not the point.
+    if (isSealedId(id)) { sendJson(res, 403, { error: "encrypted items are not shown in the file manager" }); return; }
     const abs = get(id) && absPathOf(id);
     if (!abs || !fs.existsSync(abs)) { sendJson(res, 404, { error: "not in gallery" }); return; }
     const cmd = process.platform === "darwin" ? ["open", ["-R", abs]]
@@ -1135,12 +1825,20 @@ async function handleUpload(req, res) {
     // Pixel size, measured by the browser (it had already decoded the file). Optional —
     // an upload from a client that doesn't send it is still a perfectly good entry.
     const dim = (h) => { const n = parseInt(req.headers[h], 10); return Number.isFinite(n) && n > 0 ? n : undefined; };
-    const e = record({ kind, mime, buffer, meta: { source: "upload", originalName: name,
+    // Attached in an encrypted chat, or dropped on the gallery's 🔐 half (the page says
+    // so): filed sealed.
+    const sealed = req.headers["x-gallery-sealed"] === "1";
+    // The chat it is attached in: when that chat already owns these bytes, the upload IS
+    // that file (record → ownedTwin), not a new one for the gallery.
+    let tab;
+    try { tab = decodeURIComponent(req.headers["x-gallery-tab"] || "") || undefined; } catch { tab = undefined; }
+    const e = record({ kind, mime, buffer, meta: { source: "upload", originalName: name, sealed, tab,
                                                    width: dim("x-gallery-width"), height: dim("x-gallery-height") } });
     // The whole entry rides back, not just the id: on a dedup hit the caller wants to
     // SHOW which file it already had, and that file can be far older than any page it
     // is currently displaying — without this it would have no way to render it.
-    sendJson(res, 200, { id: e.path, deduped: !!e.deduped, kind, entry: e });
+    const { plainTwin, ...entry } = e;
+    sendJson(res, 200, { id: e.path, deduped: !!e.deduped, kind, entry, ...(plainTwin ? { plainTwin } : {}) });
   } catch (err) { sendJson(res, 500, { error: err.message }); }
 }
 
@@ -1171,9 +1869,11 @@ async function handleImport(req, res) {
 
 module.exports = {
   GALLERY_DIR, record, recordMany, get, list, stats, remove, describe, rate, compact, archiveRefs, makeThumb,
+  isSealed, readMedia, withPlainFile,
   setDisplayName, setHidden, setFolder, createFolder, renameFolder, deleteFolder, listFolders, absPathOf, probeSpecs,
   handleList, handleEntry, handleFile, handleThumb, handlePutThumb, handleDelete, handleDescribe, handleRate, handleStats,
-  handleRefs, handleCompact, handleImport, handleUpload, handleReveal, handleProbe,
+  handleRefs, handleCompact, handleImport, handleUpload, handleReveal, handleProbe, handleSeal, sealExisting,
+  handleClaim, handleUnclaim, handleOwned, handleRelease, claimForChat, returnToGallery, releaseOwned, ownedBy,
   handleRename, handleHide, handleMove, handleFolderCreate, handleFolderRename, handleFolderDelete,
   backfill, missingSpecs,
   _reset() { entries = null; hashIndex = null; folders = null; },   // tests

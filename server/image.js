@@ -138,6 +138,7 @@ async function generateImage(req, res) {
             model, prompt, negative: negative_prompt, seed: options?.seed,
             width: options?.width, height: options?.height, params: options || undefined,
             conversationId: body.conversationId, msgId: body.msgId, batchIndex: i,
+            sealed: !!body.sealed || undefined,   // an encrypted chat's picture → filed encrypted
           },
         })));
       }

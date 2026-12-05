@@ -33,6 +33,7 @@ const zotero = require("./zotero");
 const feeds = require("./feeds");
 const renderSlides = require("./render-slides");
 const { tapComfy } = require("./comfy-tap");
+const vault = require("./vault");   // encryption.md: an encrypted chat's jobs stay off disk and off other screens
 
 const JOBS_FILE = path.join(config.JOBS_DIR, "jobs.json");
 // Library file imports spool their raw file here (payload carries the path) so N
@@ -42,7 +43,7 @@ const SPOOL_DIR = path.join(config.JOBS_DIR, "spool");
 let jobs = [];                  // see job shape in submitJob()
 const controllers = new Map();  // jobId -> AbortController (runtime only)
 const activeLanes = new Set();  // laneId currently draining
-const sseClients = new Set();   // SSE res objects
+const sseClients = new Map();   // SSE res → the vault session token it was opened with ("" = none)
 const cliWaiters = new Map();   // kind "cli" jobId -> { res, ahead } — the open /api/jobs/run connection
 
 const laneOf = (job) => (job.kind === "libimport" || job.kind === "starmap") ? "lib" : (job.comfyUrl || "local");
@@ -60,7 +61,9 @@ function persist() {
       fs.mkdirSync(config.JOBS_DIR, { recursive: true });
       // A cli job dies with its connection, so a restart must not bring it back: nobody
       // would be there to receive the render.
-      const clean = jobs.filter((j) => j.kind !== "cli").map(({ result, ...j }) => j);   // drop heavy result from disk
+      // An encrypted chat's job (payload.sealed) is never written down: its prompt would sit
+      // in jobs.json in plain text. The price: it does not survive a server restart.
+      const clean = jobs.filter((j) => j.kind !== "cli" && !j.sealed).map(({ result, ...j }) => j);   // drop heavy result from disk
       fs.writeFileSync(JOBS_FILE, JSON.stringify(clean));
     } catch (e) { console.warn("[jobs] persist failed:", e.message); }
   }, 200);
@@ -73,7 +76,7 @@ function persist() {
 const RESULTS_DIR = path.join(config.JOBS_DIR, "results");
 function resultPath(id) { return path.join(RESULTS_DIR, `${id}.json`); }
 function saveResult(job) {
-  if (!job || !job.result) return;
+  if (!job || !job.result || job.sealed) return;   // sealed: memory only (see persist)
   try { fs.mkdirSync(RESULTS_DIR, { recursive: true }); fs.writeFileSync(resultPath(job.id), JSON.stringify(job.result)); }
   catch (e) { console.warn("[jobs] saveResult failed:", e.message); }
 }
@@ -131,8 +134,14 @@ function dropSpool(job) {
 }
 
 // ---- SSE broadcast ----------------------------------------------------------
-function publicJob(j) {
+function publicJob(j, canSee = true) {
   const { _ctrl, ...rest } = j;
+  // An encrypted chat's job, for a client without an unlocked session (another device, a
+  // window that locked): that it exists and how far along it is — not what it is about.
+  if (j.sealed && !canSee) {
+    const { payload, result, label, hint, ...lean } = rest;
+    return { ...lean, label: "", sealed: true };
+  }
   // A cli job ticks once a second and its payload carries inline base64 references — that
   // must not ride along on every tick. Its result goes down its own connection anyway.
   if (j.kind === "cli") { const { payload, result, ...lean } = rest; return lean; }
@@ -140,9 +149,14 @@ function publicJob(j) {
 }
 function broadcast(event) {
   const data = `data: ${JSON.stringify(event)}\n\n`;
-  for (const res of sseClients) { try { res.write(data); } catch {} }
+  for (const res of sseClients.keys()) { try { res.write(data); } catch {} }
 }
-const emitUpdate = (job) => broadcast({ type: "update", job: publicJob(job) });
+// One job event, shaped per client: sealed details only reach unlocked sessions.
+function broadcastJob(type, job) {
+  if (!job.sealed) { broadcast({ type, job: publicJob(job) }); return; }
+  for (const [res, tok] of sseClients) writeEvent(res, { type, job: publicJob(job, vault.tokenLive(tok)) });
+}
+const emitUpdate = (job) => broadcastJob("update", job);
 
 // A finished job's `result` holds the full generated media as base64 (a video can be tens
 // of MB). The SSE snapshot must therefore NEVER concatenate many results into one string:
@@ -250,7 +264,7 @@ async function pumpLane(laneId) {
       if (job.kind === "cli") { settleCliJob(job); continue; }
       if (job.status === "done") saveResult(job);   // durable until the client acks
       persist();
-      broadcast(job.status === "done" ? { type: "done", job: publicJob(job) } : { type: "update", job: publicJob(job) });
+      broadcastJob(job.status === "done" ? "done" : "update", job);
       updateCliQueue();
     }
   } finally {
@@ -750,7 +764,7 @@ function settleCliJob(job) {
     : { type: "error", error: job.error || "job failed" });
   job.result = null;
   removeJob(job);
-  broadcast({ type: "update", job: publicJob(job) });   // the drawer shows the outcome briefly, then drops the row
+  broadcastJob("update", job);   // the drawer shows the outcome briefly, then drops the row
   updateCliQueue();
 }
 
@@ -807,6 +821,7 @@ async function submitJob(req, res) {
     seq: (typeof body.seq === "number") ? body.seq : undefined,   // client batch-enqueue order
     status: "queued", progress: null, result: null, error: "",
     createdAt: Date.now(), startedAt: 0, finishedAt: 0, deliveredAt: 0,
+    sealed: !!payload.sealed || undefined,   // an encrypted chat's job (see persist/publicJob)
   };
   // Library file import → spool the raw file to disk; the queued payload keeps only the path.
   if (kind === "libimport" && payload.type === "file" && payload.fileB64) {
@@ -866,9 +881,11 @@ function streamEvents(req, res) {
   // Light snapshot first (status/progress only), then each finished job's result on its own
   // line — see the note by liveJobs(). A reconnecting client settles its awaiters from these
   // per-job done/error events; the client keys off job.status, not the event `type`.
-  writeEvent(res, { type: "snapshot", jobs: liveJobs().map(publicJob) });
-  for (const j of terminalJobs()) writeEvent(res, { type: j.status === "done" ? "done" : "update", job: publicJob(j) });
-  sseClients.add(res);
+  const tok = vault.tokenOf(req);
+  const see = () => vault.tokenLive(tok);
+  writeEvent(res, { type: "snapshot", jobs: liveJobs().map((j) => publicJob(j, see())) });
+  for (const j of terminalJobs()) writeEvent(res, { type: j.status === "done" ? "done" : "update", job: publicJob(j, see()) });
+  sseClients.set(res, tok);
   const ka = setInterval(() => { try { res.write(": ka\n\n"); } catch {} }, 25000);
   req.on("close", () => { clearInterval(ka); sseClients.delete(res); });
 }
@@ -906,7 +923,8 @@ async function reorderJobs(req, res) {
     jobs = jobs.map((j) => (j.status === "queued" && rank.has(j.id)) ? ranked[qi++] : j);
     // Reorder only moves QUEUED jobs, so a live-only snapshot is sufficient AND safe — never
     // re-broadcast finished jobs' heavy results here (that path hit the same stringify crash).
-    persist(); broadcast({ type: "snapshot", jobs: liveJobs().map(publicJob) });
+    persist();
+    for (const [r, tok] of sseClients) writeEvent(r, { type: "snapshot", jobs: liveJobs().map((j) => publicJob(j, vault.tokenLive(tok))) });
   }
   sendJson(res, 200, { ok: true });
 }

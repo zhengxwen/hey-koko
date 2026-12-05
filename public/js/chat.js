@@ -12,10 +12,12 @@ import { renderRelationGraph } from './relation-graph.js';
 import { setAvatarState, showExpression, detectExpression, isCloudModel, isOffPremisesModel, resetAvatarIdle } from './avatar.js';
 import { speakMessage, stopSpeech } from './speech.js';
 import { saveChat, saveTabs } from './settings.js';
-import { getActiveTab, getTab, createTab, switchTab, renderTabs, renderAttachments } from './tabs.js';
+import { getActiveTab, getTab, createTab, switchTab, renderTabs, renderAttachments, isSealedTab } from './tabs.js';
+import { renderSealedChat } from './vault.js';
 import { parseNoteCommand, parseImagineCommands, videoThumbnail, extractKeyFrames, comfyModelSupportsRefMask } from './image-gen.js';
 import { openMaskModal } from './mask-paint.js';
-import { galleryRefsFor, deleteGalleryFiles, galleryRateWidget, galleryEntryCached, openGalleryAt } from './gallery.js';
+import { galleryRefsFor, deleteGalleryFiles, galleryRateWidget, galleryEntryCached, openGalleryAt,
+         claimForChat, returnToGallery, releaseChatMedia, releaseTabMedia } from './gallery.js';
 import { parseVoiceCommand } from './voice-gen.js';
 import { translateMessage } from './translate.js';
 import { parseUrlCommand } from './url-fetch.js';
@@ -34,7 +36,11 @@ import { t, getPrompt, getPromptLanguage } from './i18n.js';
 import { getNumCtx, getLlmTimeout, recordContextUsage, renderContextMeter } from './context-meter.js';
 import { addMemory, getMemoryPromptBlock } from './memory.js';
 import { parseRemind, addReminder, describeReminder, markActivity } from './proactive.js';
-import { activeToolSchemas, executeTool, getToolLabel, toolsActive, toolsSystemHint } from './tools.js';
+import { activeToolSchemas, executeTool, getToolLabel, searchEngineChoice, toolsActive, toolsSystemHint } from './tools.js';
+import { openInlineEditor } from './inline-editor.js';
+import { refreshTabStickies, stickySystemRules, stickyContextBlock, stickySeen, failedOps, applyStickyReply,
+         stickyStreamDisplay, stickyDisplayText, revertStickyOps, tabStickyIds, ensureSkillSticky, endStickyLive, forkTabStickies } from './sticky.js';
+import { renderStickyReceipts, openSaveToNoteMenu, handleStickyCommand, stickyStreamLabel, syncStickyDock, closeStickyDock, openStickyDock } from './sticky-dock.js';
 import { applyHighlights, captureAnchor, highlightsInSelection, registerHighlightHost, resolveHighlightHost } from './highlight.js';
 
 // ⚙ "Thinking effort" (More options). "" = leave it alone, which is what every model
@@ -845,13 +851,25 @@ function renderBgPlaceholder(message) {
   return el;
 }
 
-function forkConversation(index) {
+async function forkConversation(index) {
   const tab = getActiveTab();
   const forkedMessages = tab.messages.slice(0, index + 1).map((m) => ({ ...m }));
   const newTab = createTab(`${tab.title} ${t("msg_fork")}`, forkedMessages, tab.personality);
   newTab.persona = tab.persona;
+  // A fork of an encrypted chat is encrypted too (js/vault.js saves it sealed).
+  if (tab.vault) { newTab.vault = true; newTab._vaultLoaded = true; newTab._vaultRev = 0; newTab._vaultSaved = ""; }
   if (tab.tags && tab.tags.length > 0) {
     newTab.tags = tab.tags.map(t => ({ ...t }));
+  }
+  // Sticky notes: the chat's own notes are copied (with their history) for the fork, so
+  // each chat edits its own from here on; notes saved to disk stay shared by both.
+  // Copied before the fork appears, so nothing can be typed into the original's note.
+  if (tabStickyIds(tab).length) {
+    newTab.stickyIds = [...tab.stickyIds];
+    newTab.stickyOpen = tab.stickyOpen || null;
+    if (tab.stickyMuted?.length) newTab.stickyMuted = [...tab.stickyMuted];
+    if (tab.stickySkill) newTab.stickySkill = { ...tab.stickySkill };
+    await forkTabStickies(tab, newTab);
   }
   const tabIndex = state.tabs.indexOf(tab);
   state.tabs.splice(tabIndex, 0, newTab);
@@ -1395,6 +1413,15 @@ async function handleSkillCommand(cmd, tab, tabId, rawContent, image, video, at 
   // manifest declared one) rather than guessing.
   const kindClash = composed.kind && superseded.some((g) => g.kind && g.kind !== composed.kind);
   const newTabNote = kindClash ? ` ${getPrompt("skillNewTabHint")}` : "";
+  // The draft lives in a sticky note, not in reply bubbles: one note per guided model,
+  // reused on a later /skill of the same model; a superseded guide's note is muted along
+  // with the fold. If the note cannot be made (server down), the workshop simply falls
+  // back to drafts in the reply, as before.
+  let skillNote = null;
+  try {
+    skillNote = await ensureSkillSticky(tab, modelId, superseded.map((g) => g.model), t("sticky_skillTitle", { model: modelId }));
+    if (skillNote && state.activeTabId === tabId) openStickyDock(skillNote.id);
+  } catch (e) { console.warn("[skill] no sticky note for the draft:", e); }
   const guideMsg = {
     role: "assistant",
     // The model this guide governs + the media kind it writes for, so a later /skill
@@ -1402,6 +1429,7 @@ async function handleSkillCommand(cmd, tab, tabId, rawContent, image, video, at 
     // Guide bubbles from before these fields existed simply won't be folded automatically.
     skillGuide: modelId,
     skillKind: composed.kind || "",
+    ...(skillNote ? { skillSticky: skillNote.id } : {}),
     // Born shortened — see the clamp section. The reader asked to have this guide ON
     // HAND, not to read it: at full height it is thousands of words of instructions for
     // the model and the conversation goes off the screen.
@@ -1411,6 +1439,7 @@ async function handleSkillCommand(cmd, tab, tabId, rawContent, image, video, at 
       // asks for a DURATION and puts `--second` on the dispatch line is instructing the
       // assistant to add a flag /imagine will reject.
       `${getPrompt(SKILL_WRAPPERS[composed.style] || "skillWrapper", modelId, stagedNote, composed.kind || "")}\n\n` +
+      (skillNote ? `${getPrompt("skillStickyNote", skillNote.title, skillNote.id)}\n\n` : "") +
       `<details>\n<summary>${getPrompt("skillGuideSummary")}</summary>\n\n${composed.text}\n\n</details>`,
     timestamp: Date.now(),
   };
@@ -1512,6 +1541,15 @@ function isResendable(msg) {
   return !!msg && msg.role === "user" && !/^\/(memory|remind)(\s|$)/.test(msg.content || "");
 }
 
+// Ask again for the reply at `index` (the sticky "the AI said it changed the note but
+// didn't" receipt): resend the user turn it answers.
+export function retryReplyAt(index) {
+  const msgs = getActiveTab()?.messages || [];
+  for (let i = index - 1; i >= 0; i--) {
+    if (msgs[i]?.role === "user") { resendChatMessage(i); return; }
+  }
+}
+
 function resendChatMessage(index) {
   if (state.currentAbortController || state.imageGenAbortController) return;
   // Block only if THIS bubble's own in-page job is still running (would clobber it).
@@ -1528,6 +1566,11 @@ function resendChatMessage(index) {
   // A locked reply is kept; the new reply is inserted before it (at index+1). A bg
   // placeholder (a running job's bubble) is NOT removed — that would orphan the job.
   if (tab.messages[index + 1]?.role === "assistant" && !tab.messages[index + 1].locked && !tab.messages[index + 1].bgPlaceholder) {
+    // The reply being replaced edited sticky notes: put them back where it found them
+    // (only if nothing has touched them since), so the new attempt starts from the same
+    // text. The next turn's refresh waits for this.
+    const replaced = tab.messages[index + 1];
+    if (replaced.stickyOps?.length) revertStickyOps(replaced, tab.id).catch(() => {});
     tab.messages.splice(index + 1, 1);
   }
   saveChat();
@@ -1945,9 +1988,12 @@ function buildMessages(tabId = state.activeTabId, contextEndIndex = -1) {
   const sendTime = dom.sendTimeToggle?.checked !== false;
   // (A) Give the model an absolute clock so it can be time-aware (e.g. "this late?").
   const timeBlock = sendTime ? `\n\n${getPrompt("currentTimeContext", new Date())}` : "";
+  // Sticky-note rules: only while the tab has notes, and static, so the system prompt
+  // stays identical turn to turn (the notes' text rides on the newest user turn below).
+  const stickyRules = stickySystemRules(tab);
   const system = `${dom.persona.value}
 
-${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}`;
+${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}${stickyRules}`;
 
   // Find the last compact boundary - only include messages after it
   let startIndex = 0;
@@ -2033,6 +2079,9 @@ ${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}`;
 
   const mapped = [];
   let summaryMappedIdx = -1;
+  let lastUserOut = null;          // the newest user turn as sent — sticky notes ride on it
+  let prevAssistant = null;        // the assistant bubble before that turn (its failed sticky ops)
+  let assistantSoFar = null;
   for (const msg of relevantMessages) {
     // Folded bubbles are excluded from the model context entirely — this runs
     // before the compact-summary/file-preview branches so folding ANY bubble
@@ -2106,7 +2155,16 @@ ${nameInstruction}${getPrompt("personaSuffix")}${memoryBlock}${timeBlock}`;
     }
     if (prefix) message.content = `${prefix}${msg.content || ""}`.trimEnd();
     mapped.push(message);
+    if (msg.role === "user") { lastUserOut = message; prevAssistant = assistantSoFar; }
+    else if (msg.role === "assistant") assistantSoFar = msg;
     if (msg.timestamp) lastTs = msg.timestamp;
+  }
+  // Sticky notes: their CURRENT text goes in front of the newest user turn — never into
+  // the system prompt, where every edit would invalidate the whole cached prefix. A
+  // failure of the previous reply's tags is told to the model there too, so it can redo.
+  {
+    const block = stickyContextBlock(tab, failedOps(prevAssistant));
+    if (block && lastUserOut) lastUserOut.content = `${block}\n\n${lastUserOut.content || ""}`;
   }
 
   // Fit the history into the configured context window (num_ctx) instead of a fixed
@@ -2462,8 +2520,11 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
   const replyModel = dom.modelSelect.value;
   const showThinking = dom.showThinkingCheckbox?.checked || false;
 
+  let stickySeenRevs = {};
   try {
+    await refreshTabStickies(tabId);   // buildMessages reads the sticky cache synchronously
     const messages = await hydrateOutgoingImages(buildMessages(tabId, contextEndIndex));
+    stickySeenRevs = stickySeen(tab);
     // Surface how many images this request carries on the "sending" pill (foreground only —
     // bg jobs run headless without it).
     if (!bg) {
@@ -2600,7 +2661,7 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
         if (state.activeTabId === tabId) {
           scheduleStreamRender(() => {
             const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-            if (md) { md.innerHTML = markdownToHtml(content); scrollChatToEndIfPinned(); }
+            if (md) { md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel)); scrollChatToEndIfPinned(); }
           });
         }
       }
@@ -2625,9 +2686,16 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
     if (!bg) state.streamingInfo = null;
     if (!bg && state.activeTabId === tabId) {
       const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-      if (md) md.innerHTML = markdownToHtml(content);
+      if (md) md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel));
     }
+    // Sticky tags → note revisions; the stored reply keeps the tags, minus rewrite bodies.
+    // A Stop can also end here (the reader is cancelled rather than throwing), so ask the
+    // signal: a stopped reply writes nothing to any note.
+    const sticky = await applyStickyReply(tabId, content, { seen: stickySeenRevs, model: replyModel, cutOff: cutReason, aborted: !!abortController.signal?.aborted });
+    content = sticky.content;
     const reply = { role: "assistant", content, timestamp: Date.now(), genMs: Date.now() - genStart, ...replyMeta };
+    if (sticky.stickyOps) reply.stickyOps = sticky.stickyOps;
+    if (sticky.stickyClaim) reply.stickyClaim = true;
     const perfInfo = recordStatsOn() ? replyPerf(perf) : null;
     if (perfInfo) reply.perf = perfInfo;
     if (recordStatsOn() && replyModel) reply.replyModel = replyModel;
@@ -2655,7 +2723,7 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
       showExpression(detectExpression(content));
       if (dom.autoSpeakCheckbox.checked && state.activeTabId === tabId) {
         const lastSpeakBtn = dom.messagesEl.querySelector(".message.assistant:last-child .speakMessage");
-        if (lastSpeakBtn) speakMessage(content, lastSpeakBtn);
+        if (lastSpeakBtn) speakMessage(stickyDisplayText(content), lastSpeakBtn);
       }
     }
   } catch (error) {
@@ -2670,9 +2738,12 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
       if (content.trim()) {
         if (state.activeTabId === tabId) {
           const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-          if (md) md.innerHTML = markdownToHtml(content);
+          if (md) md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel));
         }
-        const reply = { role: "assistant", content: content.trim(), timestamp: Date.now(), genMs: Date.now() - genStart, ...replyMeta };
+        // Stopped: nothing is written to a note (a half rewrite would truncate it).
+        const sticky = await applyStickyReply(tabId, content.trim(), { seen: stickySeenRevs, model: replyModel, aborted: true });
+        const reply = { role: "assistant", content: sticky.content, timestamp: Date.now(), genMs: Date.now() - genStart, ...replyMeta };
+        if (sticky.stickyOps) reply.stickyOps = sticky.stickyOps;
         const perfInfo = recordStatsOn() ? replyPerf(perf) : null;
         if (perfInfo) reply.perf = perfInfo;
         if (recordStatsOn() && replyModel) reply.replyModel = replyModel;
@@ -2699,6 +2770,7 @@ export async function regenerateReply(tabId = state.activeTabId, insertIndex = -
     }
     setAvatarState("idle");
   } finally {
+    endStickyLive();   // the dock's live view of a note being written ends with the reply
     if (!bg) {
       state.streamingInfo = null;
       setGenerating(false);
@@ -2741,8 +2813,10 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
 
   let content = "";
   try {
+    await refreshTabStickies(tabId);
     const messages = await hydrateOutgoingImages(
       [...buildMessages(tabId, contextEndIndex), { role: "user", content: instruction }]);
+    const stickySeenRevs = stickySeen(tab);
     setSendingImageCount(countOutgoingImages(messages));
     const response = await fetch("/api/chat", {
       method: "POST",
@@ -2790,7 +2864,7 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
       if (state.activeTabId === tabId) {
         scheduleStreamRender(() => {
           const md = dom.messagesEl.querySelector('.streaming-bubble > .markdownBody');
-          if (md) { md.innerHTML = markdownToHtml(content); scrollChatToEndIfPinned(); }
+          if (md) { md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel)); scrollChatToEndIfPinned(); }
         });
       }
     }
@@ -2813,7 +2887,10 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
     if (bubble) bubble.remove();
     if (!content) return;
 
-    const reply = { role: "assistant", content, timestamp: Date.now() };
+    const sticky = await applyStickyReply(tabId, content, { seen: stickySeenRevs, model: dom.modelSelect.value, aborted: abortController.signal.aborted });
+    const reply = { role: "assistant", content: sticky.content, timestamp: Date.now() };
+    if (sticky.stickyOps) reply.stickyOps = sticky.stickyOps;
+    if (sticky.stickyClaim) reply.stickyClaim = true;
     if (inPlace && insertIndex <= tab.messages.length) tab.messages.splice(insertIndex, 0, reply);
     else tab.messages.push(reply);
     saveChat();
@@ -2821,7 +2898,7 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
     showExpression(detectExpression(content));
     if (dom.autoSpeakCheckbox.checked && state.activeTabId === tabId) {
       const lastSpeakBtn = dom.messagesEl.querySelector(".message.assistant:last-child .speakMessage");
-      if (lastSpeakBtn) speakMessage(content, lastSpeakBtn);
+      if (lastSpeakBtn) speakMessage(stickyDisplayText(content), lastSpeakBtn);
     }
   } catch (error) {
     // Proactive failures are silent — just clean up the pending bubble.
@@ -2830,6 +2907,7 @@ export async function generateProactiveReply(instruction, tabId = state.activeTa
     const bubble = dom.messagesEl.querySelector('.streaming-bubble');
     if (bubble) bubble.remove();
   } finally {
+    endStickyLive();
     state.streamingInfo = null;
     setGenerating(false);
     state.currentAbortController = null;
@@ -2848,7 +2926,7 @@ function parseSearchOptions(raw) {
   return { query: q.replace(/\s+/g, " ").trim(), deep, deepCount, count, timelimit };
 }
 
-// Web search via DuckDuckGo: fetch results, show them as a sources bubble, then
+// Web search (DuckDuckGo, or Exa first when opted in — server/search.js): fetch results, show them as a sources bubble, then
 // let the model answer the query using those results (and, with --deep, the
 // fetched page contents) as context.
 async function handleSearchCommand(raw, tab, tabId, fullContent, insertIndex = -1, contextEndIndex = -1) {
@@ -2903,17 +2981,25 @@ async function handleSearchCommand(raw, tab, tabId, fullContent, insertIndex = -
     state.currentAbortController = null;
   };
 
+  const engine = searchEngineChoice();
   try {
     const res = await fetch("/api/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: abortController.signal,
-      body: JSON.stringify({ query, deep, deepCount, count, timelimit, language: getPromptLanguage() }),
+      body: JSON.stringify({ query, deep, deepCount, count, timelimit, engine, language: getPromptLanguage() }),
     });
     const data = await res.json();
 
-    if (data.error === "captcha") { showSendError(t("search_captcha")); finish(`⚠️ ${t("search_captcha")}`); return; }
-    if (!res.ok || !data.results || data.results.length === 0) { finish(`⚠️ ${t("search_noResults")}`); return; }
+    if (data.error === "captcha") {
+      const m = t(engine === "ddg" ? "search_captchaDdg" : "search_captcha");
+      showSendError(m); finish(`⚠️ ${m}`); return;
+    }
+    if (data.error || !res.ok) {
+      const m = t("search_failed", { error: data.detail || data.error || res.status });
+      showSendError(m); finish(`⚠️ ${m}`); return;
+    }
+    if (!data.results || data.results.length === 0) { finish(`⚠️ ${t("search_noResults")}`); return; }
 
     if (pending) pending.remove();
     const lines = [`🔎 **${t("search_resultsFor", { query })}**`, ""];
@@ -2965,9 +3051,45 @@ function runToolWithTimeout(name, args, ms = 25000) {
   ]).catch((e) => `Tool "${name}" failed: ${e && e.message ? e.message : e}`);
 }
 
+// The loop's last turn goes out WITHOUT tools (round cap hit, or the model only repeated
+// calls it already made). Sending the tool rounds as-is there backfires: the chat
+// template renders each past call in the model's own call syntax (DeepSeek's
+// `<｜DSML｜ calls>` blocks, <tool_call> for others), the model writes one more of those,
+// and a server that was offered no tools has nothing to parse it with, so it arrives as
+// plain text and lands in the bubble verbatim. Seen with DeepSeek-V4.1 on a self-hosted
+// endpoint: every forced turn after five rounds came back as a raw DSML block, and none
+// did once the rounds were folded into ordinary text like this. Keeping `tools` and
+// sending tool_choice "none" did not help.
+// Each round becomes an assistant line naming the calls plus a user message carrying the
+// results, so roles still alternate (Claude requires that) and the request ends on a
+// user turn that says to answer now.
+function foldToolRounds(messages) {
+  const out = [];
+  let folded = false;
+  for (const m of messages) {
+    if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      folded = true;
+      const calls = m.tool_calls.map((c) => {
+        const a = c.function?.arguments;
+        return `${c.function?.name || "?"}(${typeof a === "string" ? a : JSON.stringify(a || {})})`;
+      });
+      out.push({ role: "assistant", content: [m.content, getPrompt("toolsFoldCalls", calls)].filter(Boolean).join("\n\n") });
+      out.push({ role: "user", content: getPrompt("toolsFoldResults") });
+    } else if (m.role === "tool") {
+      const last = out[out.length - 1];
+      if (last?.role === "user") last.content += `\n\n[${m.tool_name || "tool"}]\n${m.content}`;
+    } else {
+      out.push(m);
+    }
+  }
+  const last = out[out.length - 1];
+  if (folded && last?.role === "user") last.content += `\n\n${getPrompt("toolsFoldFinal")}`;
+  return out;
+}
+
 // Agentic reply: model can call tools (datetime/calculate/web_search/recall_memory)
-// in a loop. Uses stream:false (local models call tools more reliably non-streamed),
-// so the final answer renders at once after a "using tools" indicator.
+// in a loop. Each turn streams (see runAgentTurn), with a "using tools" indicator
+// between turns.
 export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, contextEndIndex = -1) {
   const tab = getTab(tabId);
   if (!tab || tab.locked) return;
@@ -3002,7 +3124,9 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
   setPending(t("msg_thinking"));
 
   const genStart = Date.now();
+  await refreshTabStickies(tabId);
   const messages = await hydrateOutgoingImages(buildMessages(tabId, contextEndIndex));
+  const stickySeenRevs = stickySeen(tab);
   // Tell the model what tools exist and when to use them (in the prompt language) —
   // only the ones actually offered, see toolsSystemHint().
   if (messages[0] && messages[0].role === "system") {
@@ -3022,12 +3146,13 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
   const replyModel = dom.modelSelect.value;
 
   // Run one agent turn and return an Ollama-shaped message {content, thinking,
-  // tool_calls}. LOCAL Ollama streams (stream:true) so text + thinking appear
-  // live (char-by-char) even in tool mode, while tool_calls are still collected
-  // to drive the loop. CLOUD models keep stream:false — the Claude/OpenAI proxies
-  // deliver tool-turns non-streaming by design (see server backends).
+  // tool_calls}. Every turn asks to stream, so text + thinking appear live
+  // (char-by-char) even in tool mode, while tool_calls are still collected to
+  // drive the loop — Ollama and the OpenAI-shaped backends (cloud APIs, and
+  // llama.cpp/vLLM on your own machines) both stream tool turns. The Claude proxy
+  // answers a turn that offers tools in one piece (it must hand back the raw
+  // thinking blocks), so the reply's Content-Type decides how to read it.
   async function runAgentTurn(useTools) {
-    const isCloud = isCloudModel();
     notePerfTurn(perf);
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -3035,20 +3160,20 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
       signal: abortController.signal,
       body: JSON.stringify({
         model: dom.modelSelect.value,
-        messages,
+        messages: useTools ? messages : foldToolRounds(messages),
         ...(useTools ? { tools: activeToolSchemas() } : {}),
         showThinking,                                    // display only — see thinkOff()
         ...(thinkOff() ? { think: false } : {}),
         ...(thinkEffort() ? { thinkEffort: thinkEffort() } : {}),
-        stream: !isCloud,
+        stream: true,
         options: { temperature: 0.7, num_ctx: getNumCtx() },
         timeout: getLlmTimeout(),
       }),
     });
     if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(cleanErrorMessage(d.error) || t("chat_requestFailed")); }
-    if (isCloud) {
-      // A cloud tool-turn comes back whole: the counts are usable, a prefill/decode
-      // split is not, and replyPerf drops the badge rather than invent one.
+    if (/^application\/json/i.test(res.headers.get("content-type") || "")) {
+      // A tool-turn that came back whole (Claude): the counts are usable, a
+      // prefill/decode split is not, and replyPerf drops the badge rather than invent one.
       const whole = await res.json();
       notePerfLine(perf, whole);
       notePerfWhole(perf);
@@ -3059,7 +3184,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
     const reader = res.body.getReader();
     cancelReaderOnAbort(reader, abortController.signal);   // WebKit: unblock a hung read() on Stop
     const decoder = new TextDecoder();
-    let buffer = "", content = "", thinking = "", toolCalls = [];
+    let buffer = "", content = "", thinking = "", toolCalls = [], streamError = "";
     let live = null;   // { md, thinkEl } — built lazily on the first token
     const buildLive = () => {
       if (live || state.activeTabId !== tabId || !pending) return;
@@ -3084,6 +3209,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
       if (!line.trim()) return;
       let data; try { data = JSON.parse(line); } catch { return; }
       notePerfLine(perf, data);
+      if (data.error) streamError = String(data.error);   // a backend failing part-way
       const m = data.message || {};
       if (m.thinking || m.content) notePerfChunk(perf);
       if (Array.isArray(m.tool_calls) && m.tool_calls.length) toolCalls.push(...m.tool_calls);
@@ -3102,7 +3228,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
           const details = pending?.querySelector(".thinking-details");
           if (details && details.open) { details.open = false; const s = details.querySelector("summary"); if (s) s.textContent = t("msg_thinkingSummary"); }
         }
-        if (live?.md) scheduleStreamRender(() => { if (live?.md) { live.md.innerHTML = markdownToHtml(content); scrollChatToEndIfPinned(); } });
+        if (live?.md) scheduleStreamRender(() => { if (live?.md) { live.md.innerHTML = markdownToHtml(stickyStreamDisplay(content, stickyStreamLabel)); scrollChatToEndIfPinned(); } });
       }
     };
     while (true) {
@@ -3117,6 +3243,8 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
     if (buffer.trim()) flush(buffer);
     notePerfEnd(perf);
     cancelStreamRender();
+    // Failed before saying anything: an error bubble, as when the request itself fails.
+    if (streamError && !content.trim() && !toolCalls.length) throw new Error(cleanErrorMessage(streamError) || t("chat_requestFailed"));
     return { content, thinking, tool_calls: toolCalls };
   }
 
@@ -3166,6 +3294,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
   }
 
   if (pending) pending.remove();
+  endStickyLive();
 
   if (genError) {
     if (genError.name !== "AbortError") {
@@ -3185,8 +3314,11 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
     // explains itself in this case (chat_zonedOut + failInfo); this one now does too, and
     // keeps the 🔧 steps so you can still see what it did before going quiet.
     const empty = !finalContent.trim();
-    const reply = { role: "assistant", content: finalContent.trim() || t("chat_zonedOut"),
+    const sticky = empty ? null : await applyStickyReply(tabId, finalContent.trim(), { seen: stickySeenRevs, model: replyModel, aborted: abortController.signal.aborted });
+    const reply = { role: "assistant", content: sticky ? sticky.content : t("chat_zonedOut"),
                     timestamp: Date.now(), genMs: Date.now() - genStart };
+    if (sticky?.stickyOps) reply.stickyOps = sticky.stickyOps;
+    if (sticky?.stickyClaim) reply.stickyClaim = true;
     if (empty) {
       // reason "stop" = the turn ended normally; the headline then comes from what is
       // missing (thought but never answered / produced no tokens at all / tokens but no
@@ -3211,7 +3343,7 @@ export async function agenticReply(tabId = state.activeTabId, insertIndex = -1, 
       showExpression(detectExpression(finalContent));
       if (dom.autoSpeakCheckbox.checked && state.activeTabId === tabId) {
         const btn = dom.messagesEl.querySelector(".message.assistant:last-child .speakMessage");
-        if (btn) speakMessage(finalContent, btn);
+        if (btn) speakMessage(stickyDisplayText(finalContent), btn);
       }
     } catch (e) {
       console.error("[agenticReply] post-render error (reply is fine):", e);
@@ -3646,6 +3778,8 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
   state.foldNextCommandBubble = false;
   const dispatchFromMsgId = state.dispatchFromMsgId;
   state.dispatchFromMsgId = null;
+  const dispatchFromSticky = state.dispatchFromSticky;   // ▶ pressed on a sticky note
+  state.dispatchFromSticky = null;
 
   markActivity();
 
@@ -3664,7 +3798,14 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
     return;
   }
 
-  // Handle /search command — web search via DuckDuckGo
+  // Handle /sticky [title] — open the sticky dock / make a new note. A UI command: it
+  // leaves no bubble behind (the note itself is the record).
+  if (content && /^\/sticky(\s|$)/.test(content)) {
+    await handleStickyCommand(content.replace(/^\/sticky\s*/, ""));
+    return;
+  }
+
+  // Handle /search command — web search (server/search.js, service per LLM ⚙)
   if (content && /^\/search(\s|$)/.test(content)) {
     const raw = content.replace(/^\/search\s*/, "").trim();
     await handleSearchCommand(raw, tab, tabId, content);
@@ -3704,7 +3845,9 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
 
   // Handle /clear command
   if (content && /^\/clear\s*$/.test(content)) {
+    const gone = tab.messages;
     tab.messages = [];
+    releaseTabMedia(tab.id, gone);   // the chat's own files went with what it showed
     delete tab.ctxPromptTokens;
     delete tab.ctxEvalTokens;
     delete tab.ctxTokensPerSec;
@@ -3818,6 +3961,9 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
     // which attachments produced the clip, one ▼ away. A HAND-TYPED /imagine is never
     // folded — there is no draft above it, so that bubble IS the only record.
     if (foldCommandBubble) { userMessage.folded = true; userMessage.dispatched = true; }
+    // Ran from a sticky note: say which note and which version, since the receipt is
+    // folded and the prompt it ran lives (and keeps changing) in the note.
+    if (foldCommandBubble && dispatchFromSticky) userMessage.fromSticky = dispatchFromSticky;
     // Attached video(s) are the SOURCE for a video-edit model (Bernini / Animate).
     // Several clips can be staged → each runs the workflow once (batch). They ride on
     // the user bubble for display (reusing the generatedVideos field).
@@ -4192,11 +4338,28 @@ async function openRatePopover(btn, id) {
   _ratePopover = { el: pop, onKey, onAway };
 }
 
+// 📎 — whether this file is a chat's own (not the gallery's). Lit and in 🎨's corner when
+// it is: there is no gallery tile for 🎨 to show, and "this one is the chat's" is
+// information, so it stays visible like a score does.
+function paintOwnButton(own, jump, entry, live) {
+  const owned = !!entry?.ownerTab;
+  own.classList.toggle("isOn", owned);
+  own.setAttribute("aria-pressed", owned ? "true" : "false");
+  // Outside a live bubble (an archive's read-only view) it only says what the file is.
+  // (Not `disabled`: a disabled button shows no tooltip, and the tooltip is the point.)
+  own.hidden = !live && !owned;
+  own.classList.toggle("isStatic", !live);
+  own.title = !live ? t("own_viewHint") : owned ? t("own_ownedHint") : t("own_claimHint");
+  own.setAttribute("aria-label", own.title);
+  jump.hidden = owned;
+}
+
 // The corner buttons on a generated picture/clip: ★ score at the bottom-left, 🎨 "show
-// me this one in the gallery" at the top-left, and — clips only — ✂️ straight into the
-// editor. They land in different corners, so each is positioned on its own (CSS) and
-// this only has to hand them back: a fragment rather than a wrapper.
-function makeMediaCornerButtons(id, kind) {
+// me this one in the gallery" at the top-left, 📎 "this chat's own" beside it, and —
+// clips only — ✂️ straight into the editor. They land in different corners, so each is
+// positioned on its own (CSS) and this only has to hand them back: a fragment rather
+// than a wrapper. `live`: a bubble of the open chat, where 📎 can act.
+function makeMediaCornerButtons(id, kind, { live = false } = {}) {
   const row = document.createDocumentFragment();
 
   const btn = document.createElement("button");
@@ -4205,9 +4368,6 @@ function makeMediaCornerButtons(id, kind) {
   btn.dataset.rateId = id;
   btn.setAttribute("aria-label", t("rate_btnUnrated"));
   paintRateButton(btn, null);
-  // The score is on disk, not in the message — read it once per file per session
-  // (galleryEntryCached), then paint. A miss leaves the empty ☆.
-  galleryEntryCached(id).then((e) => { if (e) paintRateButton(btn, e.rating ?? null); });
   btn.addEventListener("click", (e) => {
     e.stopPropagation();       // don't open the lightbox
     if (_ratePopover) { closeRatePopover(); return; }   // second press closes it
@@ -4227,6 +4387,36 @@ function makeMediaCornerButtons(id, kind) {
     openGalleryAt(id);         // clears the facets, un-hides a hidden file, reveals the tile
   });
   row.appendChild(jump);
+
+  // 📎 — take the file out of the gallery and into this chat, or hand it back.
+  const own = document.createElement("button");
+  own.type = "button";
+  own.className = "mediaOwnBtn";
+  own.textContent = "\u{1F4CE}";
+  paintOwnButton(own, jump, null, live);
+  own.addEventListener("click", async (e) => {
+    e.stopPropagation();       // don't open the lightbox / viewer
+    closeRatePopover();
+    const tab = getActiveTab();
+    if (!live || own.dataset.busy || !tab) return;
+    own.dataset.busy = "1";
+    try {
+      const entry = await galleryEntryCached(id);
+      if (!entry) return;      // the file is gone — nothing to own
+      if (entry.ownerTab) await returnToGallery(id);
+      else await claimForChat(id, tab);
+    } finally { delete own.dataset.busy; }
+    renderChat();              // a copy changed this chat's references; either way, repaint
+  });
+  row.appendChild(own);
+
+  // The score and the owner are on disk, not in the message — read once per file per
+  // session (galleryEntryCached), then paint. A miss leaves the empty ☆.
+  galleryEntryCached(id).then((e) => {
+    if (!e) return;
+    paintRateButton(btn, e.rating ?? null);
+    paintOwnButton(own, jump, e, live);
+  });
 
   // ✂️ — clips only, right of 🎨. The gallery's detail pane has had this button all
   // along; needing to go and find the clip there first was the only reason to leave the
@@ -4340,6 +4530,13 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
                                    keepKey = "delMedia_bubbleOnly" }) {
   if (!ids.length) return confirm(t(fallbackKey)) ? "bubble" : "cancel";
 
+  // A chat's own files (📎) are in no gallery, so "delete the file too" means nothing for
+  // them: removing the last bubble that shows one deletes it (removeMediaRefs). When the
+  // slot holds nothing else, the dialog says THAT instead of offering the gallery choice.
+  const owners = await Promise.all(ids.map((id) => galleryEntryCached(id).then((e) => !!e?.ownerTab, () => false)));
+  const nOwned = owners.filter(Boolean).length;
+  const allOwned = nOwned === ids.length;
+
   // Refs for every id behind this slot, merged. The bubble the × belongs to is not
   // "someone else" — drop it, or every file would report a reference of its own.
   const live = new Map();
@@ -4355,6 +4552,9 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
   }
   const others = [...live.values()];
   const arch = [...archived.values()];
+  const total = others.length + arch.length;
+  // All the chat's own, shown nowhere else: removing it IS deleting it — one red button.
+  const ownedGone = allOwned && !total;
 
   return new Promise((resolve) => {
     const backdrop = document.createElement("div");
@@ -4369,8 +4569,8 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
       <div class="mediaDeleteBody"></div>
       <div class="mediaDeleteActions">
         <button type="button" class="secondary mediaDeleteCancel">${escapeHtml(t("delMedia_cancel"))}</button>
-        <button type="button" class="primary mediaDeleteBubble">${escapeHtml(t(keepKey))}</button>
-        <button type="button" class="danger mediaDeleteBoth">${escapeHtml(t("delMedia_alsoGallery"))}</button>
+        <button type="button" class="${ownedGone ? "danger" : "primary"} mediaDeleteBubble">${escapeHtml(ownedGone ? t("own_delBtn") : t(keepKey))}</button>
+        ${allOwned ? "" : `<button type="button" class="danger mediaDeleteBoth">${escapeHtml(t("delMedia_alsoGallery"))}</button>`}
       </div>`;
     backdrop.appendChild(modal);
     document.body.appendChild(backdrop);
@@ -4383,7 +4583,7 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
       body.appendChild(p);
       return p;
     };
-    line("mediaDeleteLead", t(leadKey));
+    line("mediaDeleteLead", allOwned ? t("own_delLead") : t(leadKey));
     const names = document.createElement("ul");
     names.className = "mediaDeleteFiles";
     // A whole bubble can carry a dozen files; the list is here to make the delete
@@ -4401,9 +4601,9 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
     }
     body.appendChild(names);
 
-    const total = others.length + arch.length;
     if (!total) {
       line("mediaDeleteRefs", t("delMedia_onlyHere"));
+      if (ownedGone) line("mediaDeleteWarn", t("own_delGone"));
     } else {
       line("mediaDeleteRefs", t("delMedia_alsoUsed", { n: total }));
       const ul = document.createElement("ul");
@@ -4427,8 +4627,11 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
         ul.appendChild(li);
       }
       body.appendChild(ul);
-      line("mediaDeleteWarn", t("delMedia_warn"));
+      line(allOwned ? "mediaDeleteRefs" : "mediaDeleteWarn", allOwned ? t("own_delKept") : t("delMedia_warn"));
     }
+    // Some of a mixed bubble's files are the chat's own: they follow the rule above, not
+    // the choice below.
+    if (nOwned && !allOwned) line("mediaDeleteRefs", t("own_delMixed", { n: nOwned }));
 
     const done = (answer) => {
       document.removeEventListener("keydown", onKey);
@@ -4439,11 +4642,26 @@ async function confirmMediaDelete({ ids, msg, fallbackKey,
     modal.querySelector(".scanModalClose").addEventListener("click", () => done("cancel"));
     modal.querySelector(".mediaDeleteCancel").addEventListener("click", () => done("cancel"));
     modal.querySelector(".mediaDeleteBubble").addEventListener("click", () => done("bubble"));
-    modal.querySelector(".mediaDeleteBoth").addEventListener("click", () => done("gallery"));
+    modal.querySelector(".mediaDeleteBoth")?.addEventListener("click", () => done("gallery"));
     backdrop.addEventListener("mousedown", (e) => { if (e.target === backdrop) done("cancel"); });
     document.addEventListener("keydown", onKey);
     modal.querySelector(".mediaDeleteBubble").focus();
   });
+}
+
+// What the dialog's answer does, in the one order that is safe: the gallery files first
+// when that was the answer (if that fails, the references are still there to try again
+// from), then the bubble's references (`drop`), then the chat's own files that nothing
+// shows any more. "Delete the file too" is about gallery files — a chat's own file that
+// another bubble still shows is never taken by it. `also`: more ids to let go of than the
+// dialog asked about (a user bubble's attachments, which it never offers to delete).
+async function removeMediaRefs(answer, ids, drop, also = ids) {
+  if (answer === "cancel") return;
+  const owned = [];
+  for (const id of new Set([...ids, ...also])) if ((await galleryEntryCached(id))?.ownerTab) owned.push(id);
+  if (answer === "gallery") await deleteGalleryFiles(ids.filter((id) => !owned.includes(id)));
+  drop();
+  if (owned.length) await releaseChatMedia(owned, getActiveTab()?.id);
 }
 
 // A pinned bubble's pictures and clips are part of what is pinned. The buttons that
@@ -4466,11 +4684,9 @@ function makeImageDeleteButton(msgIndex, imgIdx) {
     const msg = getActiveTab()?.messages?.[msgIndex];
     const ids = slotGalleryIds(msg, imgIdx, "image");
     const answer = await confirmMediaDelete({ ids, msg, fallbackKey: "chat_confirmDelImg" });
-    if (answer === "cancel") return;
-    // File first, bubble second: if the delete fails, the reference is still there to
-    // try again from, rather than a bubble emptied of a file that never went away.
-    if (answer === "gallery") await deleteGalleryFiles(ids);
-    deleteMessageImage(msgIndex, imgIdx);
+    // File first, bubble second (removeMediaRefs): if the delete fails, the reference is
+    // still there to try again from, rather than a bubble emptied of a file that never went away.
+    await removeMediaRefs(answer, ids, () => deleteMessageImage(msgIndex, imgIdx));
   });
   return btn;
 }
@@ -5197,6 +5413,19 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
       copyButton.textContent = "📋";
       copyButton.addEventListener("click", () => copyMessageText(content, copyButton, item));
       leftActions.appendChild(copyButton);
+
+      // 🗒️ put this reply into a sticky note — the manual route when a model wrote the
+      // text into the bubble instead of using the note tags.
+      if (role === "assistant") {
+        const noteButton = document.createElement("button");
+        noteButton.className = "messageAction stickySaveMessage";
+        noteButton.type = "button";
+        noteButton.title = t("sticky_saveToNote");
+        noteButton.setAttribute("aria-label", t("sticky_saveToNote"));
+        noteButton.textContent = "🗒️";
+        noteButton.addEventListener("click", (e) => { e.stopPropagation(); openSaveToNoteMenu(noteButton, index); });
+        leftActions.appendChild(noteButton);
+      }
     }
 
     // 🕘 sits right of 复制 — and only on a bubble that actually has older versions.
@@ -5242,14 +5471,15 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         const tab = getActiveTab();
         const msg = tab?.messages?.[index];
         if (!msg || tab.locked || msg.locked) return;   // pinned/locked: no dialog for a no-op
-        const ids = msg.role === "user" ? [] : messageGalleryIds(msg);
+        const all = messageGalleryIds(msg);
+        const ids = msg.role === "user" ? [] : all;
         const answer = await confirmMediaDelete({
           ids, msg, fallbackKey: "delMsg_confirm",
           titleKey: "delMsg_title", leadKey: "delMedia_inGalleryMsg", keepKey: "delMedia_msgOnly",
         });
-        if (answer === "cancel") return;
-        if (answer === "gallery") await deleteGalleryFiles(ids);
-        deleteChatMessage(index);
+        // A user bubble's attachments are never offered for deletion — but one that is the
+        // chat's own and shown nowhere else goes with the bubble, like any of its own files.
+        await removeMediaRefs(answer, ids, () => deleteChatMessage(index), all);
       });
       rightActions.appendChild(deleteButton);
     }
@@ -5384,45 +5614,15 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         // its × and keeps resend from replacing it — editing is the same promise.
         if (getActiveTab().messages[index]?.locked) return;
         const original = getActiveTab().messages[index]?.content || "";
-        const textWidth = text.offsetWidth;
-        const input = document.createElement("textarea");
-        input.className = "editMessageInput";
-        input.style.width = textWidth + "px";
-        input.value = original;
-        input.rows = Math.max(2, original.split("\n").length);
-        text.replaceWith(input);
-        input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
-        // Grow the box to show the whole message (wrapped lines included), capped at
-        // half the viewport so long messages scroll within the textarea instead of
-        // taking over the screen. Keep growing as the user types.
-        const autosizeInput = () => {
-          input.style.height = "auto";
-          input.style.height = Math.min(input.scrollHeight + 2, Math.round(window.innerHeight * 0.5)) + "px";
-        };
-        autosizeInput();
-        input.addEventListener("input", autosizeInput);
-        // Four ways out, one per intention:
-        //   Enter          save, and ask again — but only if the text actually changed.
-        //                  A user turn is edited in order to re-ask, so the plain key
-        //                  does the whole act; re-running an untouched bubble is not
-        //                  what it was pressed for, so an unchanged Enter just closes.
-        //   Ctrl/Cmd+Enter save the wording and stop there (fix a typo in the record).
-        //   Escape         throw the edit away, leave the bubble as it was.
-        //   click outside  save, don't send. Clicking elsewhere is not a decision to
-        //                  discard what you typed — it is the least destructive reading.
-        // Resend only happens where 重发 itself would appear (a user turn that is not
-        // /memory or /remind); resendChatMessage carries the in-page-job guard.
-        // Removing the textarea fires `blur`, whose handler calls this again — and the
-        // second call would try to replace a node that is no longer in the document
-        // (which throws, and swallowed the resend below). One shot per editor.
-        let editorClosed = false;
-        function finishEdit(mode) {            // "send" | "save" | "cancel"
-          if (editorClosed) return;
-          editorClosed = true;
-          const newContent = input.value.trim();
-          const changed = !!newContent && newContent !== original;
-          if (mode !== "cancel" && changed) {
+        // The shared in-place editor (inline-editor.js — sticky notes use the same one):
+        // Enter saves and, on a user turn, asks again; Ctrl/Cmd+Enter only saves;
+        // Escape discards; clicking outside saves. Resend only happens where 重发 itself
+        // would appear (a user turn that is not /memory or /remind); resendChatMessage
+        // carries the in-page-job guard.
+        openInlineEditor(text, {
+          original,
+          width: text.offsetWidth,
+          onCommit: (newContent, mode) => {
             const scrollY = dom.messagesEl.scrollTop;
             const tab = getActiveTab();
             // Stash the version this edit replaces (with its own time), so 🕘 can
@@ -5433,23 +5633,9 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
             saveChat();
             renderChat();
             dom.messagesEl.scrollTop = scrollY;
-          } else {
-            input.replaceWith(text);
-          }
-          if (mode === "send" && changed && isResendable(getActiveTab()?.messages?.[index])) {
-            resendChatMessage(index);
-          }
-        }
-        input.addEventListener("keydown", (e) => {
-          // Shift+Enter stays a newline. Cmd is Ctrl's twin here, as it is everywhere
-          // else in this app (see the library's Cmd/Ctrl+Enter import).
-          if (e.key === "Enter" && !e.shiftKey) {
-            e.preventDefault();
-            finishEdit(e.ctrlKey || e.metaKey ? "save" : "send");
-          }
-          if (e.key === "Escape") { finishEdit("cancel"); }
+            if (mode === "send" && isResendable(getActiveTab()?.messages?.[index])) resendChatMessage(index);
+          },
         });
-        input.addEventListener("blur", () => finishEdit("save"));
       });
     }
     item.appendChild(text);
@@ -5512,7 +5698,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         // with a document gets 📥 in that corner instead: file this one, then judge it.
         if (role === "assistant") {
           const rateId = mediaRateId(_libMsg, i, "image");
-          if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "image"));
+          if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "image", { live: Number.isInteger(index) }));
           else {
             const fileBtn = makeFileIntoGalleryButton(index, i, "image");
             if (fileBtn) wrapper.appendChild(fileBtn);
@@ -5584,6 +5770,8 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
         try {
           const r = await fetch(mediaSrc(vData, vmime), { headers: { Range: "bytes=0-0" } });
           if (r.status === 404) note.textContent = t("msg_videoGone");
+          // An encrypted clip in a chat the vault does not cover, while locked.
+          else if (r.status === 423) note.textContent = t("vault_mediaLocked");
         } catch { /* offline or blocked — leave the codec note, it is the likelier cause */ }
       });
       // No autoplay — the user presses play. Muted by default so audio (LTX) never
@@ -5721,9 +5909,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
           const msg = getActiveTab()?.messages?.[index];
           const ids = slotGalleryIds(msg, vi, "video");
           const answer = await confirmMediaDelete({ ids, msg, fallbackKey: "confirm_deleteVideo" });
-          if (answer === "cancel") return;
-          if (answer === "gallery") await deleteGalleryFiles(ids);
-          deleteMessageVideo(index, vi);
+          await removeMediaRefs(answer, ids, () => deleteMessageVideo(index, vi));
         });
         wrapper.appendChild(del);
       }
@@ -5731,7 +5917,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
       // 📥 included for a clip that is not in the gallery.
       if (role === "assistant") {
         const rateId = mediaRateId(_libMsg, vi, "video");
-        if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "video"));
+        if (rateId) wrapper.appendChild(makeMediaCornerButtons(rateId, "video", { live: Number.isInteger(index) }));
         else {
           const fileBtn = makeFileIntoGalleryButton(index, vi, "video");
           if (fileBtn) wrapper.appendChild(fileBtn);
@@ -5943,6 +6129,12 @@ export function renderChat() {
   // Free the previous render's video blob URLs + observer before tearing down the DOM.
   resetVideoLazyLoading();
   dom.messagesEl.innerHTML = "";
+  // An encrypted chat whose content is not here (vault locked): a lock screen, nothing else.
+  if (isSealedTab(getActiveTab())) {
+    renderSealedChat(dom.messagesEl);
+    syncStickyDock();
+    return;
+  }
   const chat = getActiveTab().messages;
   if (chat.length === 0) {
     const rawName = (dom.userName.value || "").split(/[,，、\s]+/).filter(Boolean)[0] || "";
@@ -5954,6 +6146,7 @@ export function renderChat() {
     highlightCodeBlocks();
     renderMermaidDiagrams();
     addBlockCopyButtons();
+    syncStickyDock();
     return;
   }
 
@@ -5973,7 +6166,11 @@ export function renderChat() {
       ? message.contextImages.map((img) => mediaSrc(img))
       : undefined);
     const previews = message.displayImages;
-    const el = renderMessage(message.role, message.content, previews, index, message.timestamp, genImages, message.generatedThumbnails, message.generatedVideos, message.videoMimes, message.generatedAudio, message.audioMime, message.generatedVideoThumbnails);
+    // A reply carrying sticky tags shows only the words around them; the tags become
+    // receipts (renderStickyReceipts below). The stored content keeps the tags.
+    const shownContent = message.role === "assistant" ? stickyDisplayText(message.content) : message.content;
+    const el = renderMessage(message.role, shownContent, previews, index, message.timestamp, genImages, message.generatedThumbnails, message.generatedVideos, message.videoMimes, message.generatedAudio, message.audioMime, message.generatedVideoThumbnails);
+    if (el && message.role === "assistant" && (message.stickyOps?.length || message.stickyClaim)) renderStickyReceipts(el, message, index);
     // Tag with the stable id so the jobs drawer can scroll a finished job into view.
     if (el && message.id) el.dataset.msgId = message.id;
     // Backfill posters for videos generated before thumbnails existed, so they
@@ -6053,6 +6250,12 @@ export function renderChat() {
         const preview = (message.content || "").length > 80 ? message.content.substring(0, 80) + "..." : (message.content || "");
         toggle.title = ts ? `${ts}\n${preview}` : preview;
       }
+    }
+    if (message.fromSticky && el) {
+      const tag = document.createElement("span");
+      tag.className = "stickyFromTag";
+      tag.textContent = t("sticky_fromNote", { title: message.fromSticky.title || "", rev: message.fromSticky.rev ?? "" });
+      el.appendChild(tag);
     }
     if (message.isTranslating && el) {
       // Show translating state as a side-by-side translation bubble
@@ -6157,7 +6360,7 @@ export function renderChat() {
       sendSucceeded();
       const body = document.createElement("div");
       body.className = "markdownBody";
-      body.innerHTML = markdownToHtml(state.streamingInfo.content);
+      body.innerHTML = markdownToHtml(stickyStreamDisplay(state.streamingInfo.content, stickyStreamLabel));
       bubble.appendChild(body);
     }
     const idx = state.streamingInfo.insertIndex;
@@ -6202,6 +6405,7 @@ export function renderChat() {
   else if (keepPosition) setScrollTop(prevScrollTop);
   refreshScrollState();
   updateHighlightsUI();   // keep the highlights browser badge/list in sync
+  syncStickyDock();       // the sticky dock follows the active tab
 }
 
 // ── Text highlighting / annotation ────────────────────────────────────────
@@ -6793,7 +6997,7 @@ function renderHighlightsPanel(items = gatherHighlights()) {
   }
 }
 
-function openHighlightsPanel() { document.querySelector(".shell")?.classList.add("hlOpen"); renderHighlightsPanel(); }
+function openHighlightsPanel() { closeStickyDock(); document.querySelector(".shell")?.classList.add("hlOpen"); renderHighlightsPanel(); }
 function closeHighlightsPanel() { document.querySelector(".shell")?.classList.remove("hlOpen"); }
 function toggleHighlightsPanel() {
   const shell = document.querySelector(".shell");

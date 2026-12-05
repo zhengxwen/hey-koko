@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Xiuwen Zheng
 
+// One family owns its own naming rule — see the header of server/eros-h3.js for why.
+const { EROS_H3_RE, erosH3, erosH3FromId, erosH3Label } = require("./eros-h3");
+
+// SulphurAI numbers its uncensored finetunes by its OWN generation, not by the base
+// model's: Sulphur 2 is an LTX-2.3 finetune, Sulphur 3 is a MiniMax H3 one. So the family
+// word says nothing about the architecture, and the LTX rules' bare /sulphur/ claims a
+// Sulphur-3 checkpoint — giving it the "ltx2-sulphur" id, the "LTX-2 Sulphur" label,
+// LTX's 1920x1088 envelope and, in comfy.js, the LTX AV builder. All of it silently: an
+// LTX graph validates with any checkpoint in the folder, because the enum check only asks
+// whether the filename is in that directory, not what architecture it holds (the same way
+// Sulphur 2 itself was first mis-detected). So this rule runs BEFORE every LTX rule, and
+// LTX_MODEL_RE excludes it explicitly rather than relying on rule order alone.
+//
+// Both spellings the line is published under:
+//   s3 / s3_raw / s3_ref2va / s3_raw_int8 / s3_w4a8        SulphurAI/Sulphur-3 itself
+//   sulphur3-int8-convrot / Sulphur-3_Ref2VA-…             third-party quantisations
+// The bare "s3" branch needs a separator or the end after it — that is what keeps it from
+// firing inside an unrelated word, and it matched 0 of the 121 model files on the live box.
+const SULPHUR3_RE = /sulphur[-_. ]?3|(?:^|[_-])s3(?=[_.-]|$)/i;
+
 // MODEL IDENTITY. One canonical, stable, lowercase id per model — the key the gallery
 // records, the `-m/--model` flag accepts, and the picker labels itself from.
 //
@@ -86,12 +106,18 @@ const PRECISION_RE = new RegExp(`(?:^|[_-])(?:pruned_)?(${PRECISION_TOKENS})(?=[
 // this the beta_7 pair cannot both be reached: the bare 37 GiB file would carry no tier,
 // so "auto" would take the int8HQ sibling and NO ⚙ precision setting could ask for the
 // other one — a downloaded weight with no way to select it.
-const EROS_BARE_BF16_RE = /10eros.*h3/i;
+// The set is TenStrip's 10Eros H3 line and only it, which is not a question this module
+// answers any more: that family renames itself often enough to have its own rule, in
+// server/eros-h3.js, and EROS_H3_RE is the sentinel it publishes.
+// Sulphur 3 is the second such line, for the same reason and with the same sizes: its
+// tier-less files (s3, s3_raw, s3_ref2va) are 37.46 GiB each — byte-for-byte the pruned
+// bf16 build — while every quantisation says so in the name (s3_raw_int8, s3_w4a8,
+// sulphur3-int8-convrot).
 const PRECISION_RE_G = new RegExp(`(?:^|[_-])(?:pruned_)?(?:${PRECISION_TOKENS})(?=[_.-]|$)`, "ig");
 
 function precisionOf(name) {
   const m = PRECISION_RE.exec(name || "");
-  if (!m) return EROS_BARE_BF16_RE.test(name || "") ? "bf16" : null;
+  if (!m) return EROS_H3_RE.test(name || "") || SULPHUR3_RE.test(name || "") ? "bf16" : null;
   const tok = m[1].toLowerCase();
   if (tok.startsWith("nvfp4")) return "nvfp4";
   if (tok === "mxfp8") return "mxfp8";
@@ -182,9 +208,11 @@ const SENTINEL_IDS = {
   "ltx25-outpaint": "ltx2.5-22b:outpaint",
   "ltx25-inpaint": "ltx2.5-22b:inpaint",
   "ltx-foley": "ltx2.3-22b:foley",
+  "ltx-ia2v": "ltx2.3-22b:ia2v",
   "ltx25-track": "ltx2.5-22b:track",
   infinitetalk: "infinitetalk:dub",
   infinitetalk_speak: "infinitetalk:speak",
+  longcat_avatar: "longcat-avatar-1.5:speak",
   "video-enhance": "video-enhance",
   "image-upscale": "image-upscale",
   triposplat: "triposplat",
@@ -225,6 +253,9 @@ const FILE_ID_RULES = [
   [/pony/, "pony-v6-xl"],
   [/hidream.?i1/, "hidream-i1"],
   [/hidream.?o1/, "hidream-o1"],
+  // SenseNova U1.6 — SenseTime's unified model. The version is part of the id: U1.5 is a
+  // different set of weights (the same nodes run it), and its LoRAs do not fit U1.6.
+  [/sense.?nova.?u1.?6/, "sensenova-u1.6"],
   [/hidream.?e1/, "hidream-e1.1"],
   [/z.?image.?turbo/, "zimage-turbo"],
   // Krea-2 ships two open checkpoints of the same 12B DiT: `raw` (the pretrained
@@ -251,6 +282,18 @@ const FILE_ID_RULES = [
   [/qwen.?image/, "qwen-image"],
   [/omnigen/, "omnigen2"],
   [/pix2pix|instruct.?pix/, "instruct-pix2pix"],
+  // Sulphur 3 BEFORE the Sulphur rule below, which matches its filenames too — see
+  // SULPHUR3_RE for why one family word covers two architectures. One rule, three ids,
+  // because these are three different weight FILES rather than three quantisations of
+  // one: `s3_raw` is the same merge WITHOUT the RL LoRA and is the only variant with an
+  // official int8, so folding it into `s3`'s id would make the ⚙ precision menu offer
+  // "int8" on the recommended weight and silently load the other one — the mistake
+  // krea2-raw/krea2-turbo and boogu-base/boogu-turbo have their own ids to avoid. The
+  // task segment follows the stock H3 ids; ref2va wins over "raw" because the task is
+  // what decides the builder's inputs. Named "minimax-h3-…" so the H3 prefix rules
+  // (1376x768 in MAX_SIZE, the h3-prompt-writing skill) pick it up without an edit:
+  // the finetune changes no tensor shape, so H3's envelope is its envelope.
+  [SULPHUR3_RE, (b) => `minimax-h3-sulphur3${/ref2va/.test(b) ? "-r2v" : /(?:^|[_-])raw/.test(b) ? "-raw" : "-t2v"}`],
   [/sulphur/, "ltx2-sulphur"],
   [/ltx.?2[._]?5/, "ltx2.5-22b"],
   [/ltx/, "ltx2.3-22b"],
@@ -260,6 +303,13 @@ const FILE_ID_RULES = [
   // model. The DiT is the only file that reaches an id: its text encoder and audio VAE
   // are companions resolved off disk, never dropdown entries.
   [/minimax.?music.?3/, "minimax-music3"],
+  // MiniMax-H3-Image BEFORE every H3 video rule: "minimax_h3_image_pruned_int8_convrot"
+  // matches the bare /minimax.?h3/ below and would take the "minimax-h3-t2v" id — the same
+  // id and the same precision as the stock fl2va int8 weight, so the two would fold into
+  // one picker row and the precision menu could hand the video graph an image DiT.
+  // The h3-prompt-writing skill lists this id under excludeModels: its "minimax-h3"
+  // prefix would otherwise inject the VIDEO prompt guide for an image model.
+  [/minimax.?h3.?image/, "minimax-h3-image"],
   // Ref-Delta BEFORE the task-word rules: these builds carry the ref2va capability as a
   // rank-1024 SVD of the reference delta baked onto the fl2va base, so the filename says
   // "refdelta" / "Ref-Delta" and never "ref2va" — left to the rules below they take the
@@ -301,18 +351,14 @@ const FILE_ID_RULES = [
   // after the colon states CAPABILITY rather than whatever the file is called this month.
   // A build with no task word is all-mode → ":hybrid", which is also the token /skill's
   // manifest modeRules and the H3 model note match on.
-  [/10eros(?=.*h3)/, (b) => {
-    const beta = (b.match(/beta[-_]?(\d+)/) || [])[1];
-    const v = beta ? `-beta${beta}` : "";
-    const turbo = /turbo|fast.?h3|fastv2|vsa.?gates/.test(b);
-    // The author's own VSA-gated attempt at the Fastv2 target ships marked UNSTABLE
-    // ("multiple issues but looks and sounds perfect at 8 steps"). It gets its own row so
-    // choosing it is deliberate and a gallery entry says which build made the clip.
-    if (/unstable|vsa.?gates/.test(b)) return `10eros-max-h3${v}:hybrid-vsa-unstable`;
-    if (/ref2va/.test(b)) return `10eros-max-h3${v}-r2v${turbo ? ":turbo" : ""}`;
-    if (/fl2va/.test(b)) return `10eros-max-h3${v}-t2v${turbo ? ":turbo" : ""}`;
-    return `10eros-max-h3${v}:hybrid${turbo ? "-turbo" : ""}`;
-  }],
+  // 10Eros-Max — TenStrip's community graft onto H3 (donor character from LTX 2.3 /
+  // Wan 2.2 / Krea 2 grafted into H3's attention layers). Same architecture and the same
+  // builder, so it is NOT a precision variant of the stock weight and gets ids of its
+  // own; TURBO is step-distilled into the checkpoint, which changes the sampling recipe,
+  // so that splits too. All of it — the generation, the partition, the build, the re-cuts
+  // — is read by the family's own rule, because its filenames move faster than its
+  // weights and four sentinels have already been broken by that. One rule, one file.
+  [EROS_H3_RE, (b) => erosH3(b).id],
   [/phantom.*14b/, "phantom-14b"],
   [/phantom/, "phantom-1.3b"],
   [/hunyuan[._-]?3d/, "hunyuan3d-2.1"],
@@ -354,10 +400,15 @@ const ID_LABELS = {
   "phantom-14b": "Phantom-Wan 14B",
   "phantom-1.3b": "Phantom-Wan 1.3B",
   "minimax-music3": "MiniMax Music 3 (text → song)",
+  "minimax-h3-image": "MiniMax H3 Image",
   "minimax-h3-t2v": "MiniMax H3 (t2v / i2v)",
   "minimax-h3-r2v": "MiniMax H3 (r2v)",
   "minimax-h3:refdelta": "MiniMax H3 Ref-Delta Fused (all modes)",
   "minimax-h3:fused-turbo": "MiniMax H3 Fused Turbo (all modes)",
+  // Spelled "Sulphur 3", never bare "Sulphur": the LTX-2 label below is the other one.
+  "minimax-h3-sulphur3-t2v": "MiniMax H3 Sulphur 3 (t2v / i2v)",
+  "minimax-h3-sulphur3-r2v": "MiniMax H3 Sulphur 3 (r2v)",
+  "minimax-h3-sulphur3-raw": "MiniMax H3 Sulphur 3 raw (t2v / i2v)",
   "10eros-max-h3-t2v": "10Eros-Max H3 (t2v / i2v)",
   "10eros-max-h3-r2v": "10Eros-Max H3 (r2v)",
   "10eros-max-h3-t2v:turbo": "10Eros-Max H3 TURBO (t2v / i2v)",
@@ -370,10 +421,13 @@ const ID_LABELS = {
   "ltx2.5-22b:outpaint": "LTX-2.5 22B Outpaint",
   "ltx2.5-22b:inpaint": "LTX-2.5 22B Inpaint",
   "ltx2.3-22b:foley": "LTX-2.3 22B Foley (video → sound)",
+  "ltx2.3-22b:ia2v": "LTX-2.3 22B (photo speaks)",
   "ltx2.5-22b:track": "LTX-2.5 22B Motion Track",
   "ltx2.3-22b:msr": "LTX-2.3 22B MSR",
   "ltx2.3-22b:union": "LTX-2.3 22B Union",
-  "ltx2-sulphur": "LTX-2 Sulphur",
+  // Architecture first, then the finetune's own generation — the shape "MiniMax H3
+  // Sulphur 3" uses, so the picker cannot read as one model with a version suffix.
+  "ltx2-sulphur": "LTX-2.3 Sulphur 2",
   hunyuanvideo: "HunyuanVideo",
   "hunyuan3d-2.1": "Hunyuan3D 2.1",
   pixal3d: "Pixal3D",
@@ -381,6 +435,7 @@ const ID_LABELS = {
   trellis2: "TRELLIS.2",
   "infinitetalk:dub": "InfiniteTalk (dub / lip-sync)",
   "infinitetalk:speak": "InfiniteTalk (photo speaks)",
+  "longcat-avatar-1.5:speak": "LongCat-Video-Avatar 1.5 (photo speaks)",
   "flux1-dev": "Flux.1 dev",
   "flux1-kontext": "Flux.1 Kontext",
   "flux3-klein": "FLUX 3 Klein",
@@ -388,6 +443,7 @@ const ID_LABELS = {
   "pony-v6-xl": "Pony Diffusion V6 XL",
   "hidream-i1": "HiDream-I1",
   "hidream-o1": "HiDream-O1",
+  "sensenova-u1.6": "SenseNova U1.6",
   "hidream-e1.1": "HiDream-E1.1",
   "zimage-turbo": "Z-Image Turbo",
   "krea2-turbo": "Krea-2 Turbo",
@@ -434,7 +490,13 @@ const ID_LABELS = {
 // is a single line, but the number has to come from the model card or a measured run,
 // not from what looks plausible.
 const ID_MAX_SIZE = [
-  [/^minimax-h3/, "1376x768"],
+  // Not minimax-h3-image: a separate image model whose envelope (4-20 MP per the official
+  // ComfyUI templates) is nothing like the video model's.
+  [/^minimax-h3(?!-image)/, "1376x768"],
+  // MiniMax-H3-Image's model card: "It generates images of about 16 megapixels at every
+  // aspect ratio, from 4096x4096 (1:1) to 6272x2688 (21:9)" and "generally gives the best
+  // results at around 16 MP" (working range about 4-20 MP).
+  [/^minimax-h3-image/, "4096x4096"],
   // The graft changes no tensor shape — verified by diffing all 532 shared tensors against
   // the stock checkpoint (0 mismatches) — so its native envelope is H3's.
   [/^10eros-max-h3/, "1376x768"],
@@ -448,6 +510,9 @@ const ID_MAX_SIZE = [
   // (MATCH_MAX_PIXELS = 4 * 1024 * 1024, "native 4K" in their launch post) and the
   // workflows they ship default to 4.0 MP — the square of that is 2048².
   [/^flux3-klein/, "2048x2048"],
+  // SenseNova U1.6: SenseTime's pixel budgets run 1m to 16m (1024² each, 4m the default —
+  // sensenova_u1/utils/resolutions.py), and the canvas node stops at 4096 a side.
+  [/^sensenova/, "4096x4096"],
 ];
 
 function maxSizeForId(id) {
@@ -495,20 +560,10 @@ function galleryModelId(requested, resolved) {
 // Display name for an id (or for a raw name, via its id).
 function labelForId(id) {
   if (ID_LABELS[id]) return ID_LABELS[id];
-  // Versioned 10Eros builds — the id is built from the filename (see FILE_ID_RULES), so
-  // the label is too. This is the text the model picker shows (modelMeta.label), and with
-  // several betas installed it is the only thing telling the rows apart, so it spells out
-  // the beta, the step class and the ⚠ on the author's unstable build.
-  const eros = /^10eros-max-h3(?:-beta(\d+))?(?:-(r2v|t2v))?(?::([a-z0-9-]+))?$/.exec(String(id || ""));
-  if (eros) {
-    const [, beta, task, build = ""] = eros;
-    const out = ["10Eros-Max H3"];
-    if (beta) out.push(`beta${beta}`);
-    if (/turbo/.test(build)) out.push("TURBO");
-    if (/unstable/.test(build)) out.push("VSA ⚠ unstable");
-    out.push(build.startsWith("hybrid") ? "hybrid (all modes)" : task === "r2v" ? "(r2v)" : "(t2v / i2v)");
-    return out.join(" ");
-  }
+  // 10Eros builds: the id is built from the filename by the family's rule, so the label
+  // is built from the id by the same rule. This is the text the model picker shows.
+  const eros = erosH3FromId(id);
+  if (eros) return erosH3Label(eros);
   if (String(id || "").startsWith("ltx2.5-22b:fx-")) {
     const fx = id.slice(14).replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
     return `LTX-2.5 22B ${fx}`;
@@ -518,6 +573,7 @@ function labelForId(id) {
 
 module.exports = {
   maxSizeForId,
+  SULPHUR3_RE,
   PRECISION_RE_G, PREC_AUTO_ORDER,
   precisionOf, precisionBase, pickPrecision, bestTier,
   canonicalModelId, galleryModelId, labelForId,

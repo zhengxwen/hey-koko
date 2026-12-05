@@ -194,7 +194,9 @@ export function markdownToHtml(markdown, opts) {
       html.push(`<div class="svg-block">${sanitizeSvg(code)}</div>`);
     } else {
       const langClass = codeBlockLang ? ` class="language-${escapeHtml(codeBlockLang)}"` : "";
-      html.push(`<pre><code${langClass}>${escapeHtml(code)}</code></pre>`);
+      // data-lang keeps the fence's own tag (hljs later adds a guessed language class).
+      const langData = codeBlockLang ? ` data-lang="${escapeHtml(codeBlockLang)}"` : "";
+      html.push(`<pre${langData}><code${langClass}>${escapeHtml(code)}</code></pre>`);
     }
     codeLines = [];
     codeBlockLang = "";
@@ -595,12 +597,18 @@ function attachImagineButton(pre) {
     // replacing the one a previous press of this same ▶ left there. renderChat stamps
     // the stable id on every bubble, which is what survives edits/deletions above.
     state.dispatchFromMsgId = btn.closest("[data-msg-id]")?.dataset.msgId || null;
+    // …or it is a sticky note's ▶: the receipt names the note and the version that ran.
+    const noteEl = btn.closest("[data-sticky-id]");
+    state.dispatchFromSticky = noteEl
+      ? { id: noteEl.dataset.stickyId, rev: Number(noteEl.dataset.stickyRev) || 0, title: noteEl.dataset.stickyTitle || "" }
+      : null;
     dom.chatForm.requestSubmit();
     // sendMessage consumes the flag synchronously (the submit handler has no await
     // before it), so this only disarms the case where the handler bailed out early —
     // a stale flag must never fold the user's next hand-typed command.
     state.foldNextCommandBubble = false;
     state.dispatchFromMsgId = null;
+    state.dispatchFromSticky = null;
     dom.messageInput.value = draft;
     dom.messageInput.dispatchEvent(new Event("input", { bubbles: true }));  // autosize + button state
     btn.textContent = "✓";
@@ -659,6 +667,33 @@ function attachOfficeButton(pre) {
   wrap.appendChild(btn);
 }
 
+// 🗒️ on a chat code block: save the block into a sticky note (sticky-dock.js registers
+// the handler — a hook rather than an import, since the dock renders with this module).
+let blockNoteHandler = null;
+export function setBlockNoteHandler(fn) { blockNoteHandler = fn; }
+
+function attachNoteButton(pre) {
+  const wrap = pre.parentElement?.classList.contains("mdBlockWrap") ? pre.parentElement : null;
+  if (!wrap || wrap.querySelector(".mdNoteBtn")) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "mdNoteBtn";
+  btn.title = t("sticky_blockSave");
+  btn.setAttribute("aria-label", t("sticky_blockSave"));
+  btn.textContent = "🗒️";
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const code = pre.querySelector("code");
+    const body = ((code ? code.textContent : pre.textContent) || "").replace(/\s+$/, "");
+    if (!body || !blockNoteHandler) return;
+    // Back to Markdown with the fence's own language, so the note renders the same
+    // block (and an ```imagine block keeps its ▶ there).
+    const lang = pre.dataset.lang || "";
+    blockNoteHandler({ text: `\`\`\`${lang}\n${body}\n\`\`\``, anchor: btn });
+  });
+  wrap.appendChild(btn);
+}
+
 export function addBlockCopyButtons(container) {
   const root = container || document.querySelector("#messages");
   if (!root) return;
@@ -678,6 +713,8 @@ export function addBlockCopyButtons(container) {
     // after attachCopyButton, which builds the .mdBlockWrap the button hangs off.
     if (isImagineBlock(el)) attachImagineButton(el);
     else if (isOfficeBlock(el)) attachOfficeButton(el);
+    // Only in the chat: inside the dock the block already IS in a note.
+    if (blockNoteHandler && el.closest("#messages")) attachNoteButton(el);
   });
   // Blockquotes — copy the quoted text (as rendered, without the > markers).
   // Only the outermost quote gets a button; nested quotes are covered by it.

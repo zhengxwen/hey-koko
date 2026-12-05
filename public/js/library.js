@@ -17,6 +17,7 @@ import { applyHighlights, registerHighlightHost } from './highlight.js';
 import { saveTabs } from './settings.js';
 import { createTab, switchTab } from './tabs.js';
 import { t, getPromptLanguage } from './i18n.js';
+import { visibleText } from './sticky-protocol.js';
 import { setMentionDocs } from './mentions.js';
 import { enqueueBgJob, openBgDrawer, closeBgDrawer } from './bg-jobs.js';
 import { initListKeyNav } from './list-keynav.js';
@@ -248,7 +249,8 @@ export async function writeTabToLibrary(tab) {
   const blocks = tab.messages
     .filter((m) => (m.content && m.content.trim()) || (m.generatedImages && m.generatedImages.length))
     .map((m, i) => {
-      const b = { id: `b${i}`, role: m.role, section: m.librarySection || "", content: m.content || "" };
+      // A reply's sticky-note tags stay out of the library: the notes are not part of the doc.
+      const b = { id: `b${i}`, role: m.role, section: m.librarySection || "", content: m.role === "assistant" ? visibleText(m.content || "") : (m.content || "") };
       if (m.highlights && m.highlights.length) b.highlights = m.highlights;   // carry highlights back to library
       // A library doc is its own long-lived store: inline the bytes rather than
       // pointing into the gallery, where the file could later be deleted.
@@ -262,7 +264,8 @@ export async function writeTabToLibrary(tab) {
         b.kind = m.role === "user" ? "user" : "reply"; b.embed = false; addImg();
       }
       return b;
-    });
+    })
+    .filter((b) => b.content.trim() || b.image);   // a reply that was only sticky tags
   // Any block image that is a gallery reference gets pulled inline here, so the
   // document stays readable even if that artifact is later deleted from the gallery.
   await Promise.all(blocks.map(async (b) => {

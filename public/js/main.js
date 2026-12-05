@@ -10,14 +10,18 @@ import { markdownToHtml } from './markdown.js';
 import { initTheme } from './theme.js';
 import { initAvatar, updateCloudBadge, relocalizeAvatarPicker } from './avatar.js';
 import { pauseOrStopSpeech, populateVoiceList } from './speech.js';
-import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
+import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, applyTranslateBtnsVisibility, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
 import { parseDocCommand, handleDocCommand, setOfficeDocDeps, isOfficeFile } from './office-doc.js';
-import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState } from './tabs.js';
+import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState, isSealedTab } from './tabs.js';
+import { initVault, setVaultDeps, openUnlockDialog, relocalizeVault, isSealedMediaUrl } from './vault.js';   // encryption.md: encrypted chats
 import { initOllama, loadModels, loadImageModels, loadComfyModels, refreshBgWorkers, loadEmbedModels, updateImageGenOptions, updateComfyMultiHint, openModelBrowser, openComfyModelPicker, syncComfyModelPickLabel, relocalizeComfyModels, relocalizeBrowseOption, BROWSE_MODELS_VALUE } from './ollama.js';
 import { setDeps as imageGenSetDeps, videoThumbnail, videoNaturalSize, comfyModelSupportsRefMask } from './image-gen.js';
 import { setDeps as voiceGenSetDeps } from './voice-gen.js';
 import { setRenderChat as translateSetRenderChat, stopTranslation } from './translate.js';
-import { renderChat, sendMessage, setGenerating, regenerateReply, analyzeMedia, generateProactiveReply, markStopping, showSendError, initHighlightUI } from './chat.js';
+import { renderChat, sendMessage, setGenerating, regenerateReply, analyzeMedia, generateProactiveReply, markStopping, showSendError, initHighlightUI, retryReplyAt } from './chat.js';
+import { initStickyDock, setStickyDockDeps, relocalizeStickyDock } from './sticky-dock.js';
+import { exportStickies, importStickies, stickyNotesForExport, remapStickyIds } from './sticky.js';
+import { visibleText } from './sticky-protocol.js';
 import { setDeps as urlFetchSetDeps, handleUrlCommand, handleMultiUrlCommand } from './url-fetch.js';
 import { setToolCmdDeps } from './tool-cmd.js';
 import { openToolsDialog, refreshToolsConfigBtn } from './tools-dialog.js';
@@ -31,7 +35,8 @@ import { renderPersonalityOptions, saveCurrentPersonaAsPreset, renameCurrentPres
 import { DEFAULT_AI_NAME } from './constants.js';
 import { applyUILanguage, t, getPrompt, composerAiName } from './i18n.js';
 import { refreshModelMaxContext, renderContextMeter, getLlmTimeout } from './context-meter.js';
-import { loadMemories, getMemories, addMemory, updateMemory, removeMemory, setMemoryChangeHandler } from './memory.js';
+import { loadMemories } from './memory.js';
+import { initMemoryUI, refreshMemoryManageBtn } from './memory-dialog.js';
 import { loadReminders, getReminders, removeReminder, describeReminder, setReminderChangeHandler, setDeliverHandler, startScheduler } from './proactive.js';
 import { initPanelResize } from './panel-resize.js';
 import { openMaskModal } from './mask-paint.js';
@@ -204,10 +209,13 @@ dom.uiLanguageSelect.addEventListener("change", () => {
   relocalizeComfyModels(); // rebuild ComfyUI dropdown so its i18n labels (optgroups + image-upscale) follow the switch
   relocalizeBrowseOption(); // re-label the "browse all models" option (dynamically added, so applyI18n misses it)
   updateComfyMultiHint(); // model hint line / option tooltips / ⚙ placeholders are localized
-  renderMemoryList();   // empty-state text is localized (memory_empty)
+  refreshMemoryManageBtn(); // label carries a count, so it's not in the static i18n bindings
   renderReminderList(); // empty-state text is localized (reminder_listEmpty)
   relocalizeAvatarPicker(); // avatar tooltips are localized (avatar_*)
+  relocalizeStickyDock(); // dock labels are built in JS
   refreshToolsConfigBtn(); // label carries a count, so it's not in the static i18n bindings
+  relocalizeVault(); // 🔐 button tooltip
+  renderTabs(); // an encrypted tab's placeholder title is localized
   renderChat();
   saveCurrentSettings();
 });
@@ -240,6 +248,9 @@ if (dom.toolsToggle) dom.toolsToggle.addEventListener("change", () => { saveCurr
 // figures keep showing them, because the measurement cannot be taken again and hiding
 // it would look like the data was lost.
 if (dom.recordStatsToggle) dom.recordStatsToggle.addEventListener("change", saveCurrentSettings);
+if (dom.showTranslateBtnsToggle) {
+  dom.showTranslateBtnsToggle.addEventListener("change", () => { applyTranslateBtnsVisibility(); saveCurrentSettings(); });
+}
 // Per-tool choices live in their own dialog; the button shows the enabled count.
 if (dom.toolsConfigBtn) {
   dom.toolsConfigBtn.addEventListener("click", openToolsDialog);
@@ -516,6 +527,7 @@ if (dom.numCtxSelect) {
   }
   // The timeout changes nothing about what gets sent, so no meter refresh.
   dom.llmTimeout?.addEventListener("change", saveCurrentSettings);
+  dom.searchEngineSelect?.addEventListener("change", saveCurrentSettings);
 }
 // ⚙ next to the Basic tab's one-line personality summary — same modal pattern again.
 {
@@ -558,87 +570,10 @@ if (dom.embedModelSelect) {
   });
 }
 
-// --- Long-term memory manager ---
-function renderMemoryList() {
-  const list = dom.memoryList;
-  if (!list) return;
-  const mems = getMemories();
-  list.innerHTML = "";
-  if (!mems.length) {
-    const empty = document.createElement("div");
-    empty.className = "memoryEmpty";
-    empty.textContent = t("memory_empty");
-    list.appendChild(empty);
-    return;
-  }
-  for (const m of mems) {
-    const row = document.createElement("div");
-    row.className = "memoryItem";
+// --- Long-term memory: the panel carries only a "Manage… (N)" button; the list, the
+// add row and "Extract from chat" live in the dialog it opens (js/memory-dialog.js).
+initMemoryUI();
 
-    const span = document.createElement("span");
-    span.className = "memoryItemText";
-    span.textContent = m.text;
-    span.title = t("memory_editHint");
-    span.addEventListener("click", () => {
-      const next = prompt(t("memory_editPrompt"), m.text);
-      if (next !== null) updateMemory(m.id, next);
-    });
-
-    const del = document.createElement("button");
-    del.type = "button";
-    del.className = "memoryItemDelete";
-    del.title = t("memory_deleteTitle");
-    del.textContent = "×";
-    del.addEventListener("click", () => removeMemory(m.id));
-
-    row.appendChild(span);
-    row.appendChild(del);
-    list.appendChild(row);
-  }
-}
-
-// Re-render the list whenever memories change (add/edit/delete, incl. /memory)
-setMemoryChangeHandler(renderMemoryList);
-renderMemoryList();
-
-if (dom.memoryAddBtn && dom.memoryInput) {
-  const addFromInput = () => {
-    const text = dom.memoryInput.value.trim();
-    if (!text) return;
-    addMemory(text);
-    dom.memoryInput.value = "";
-    dom.memoryInput.focus();
-  };
-  dom.memoryAddBtn.addEventListener("click", addFromInput);
-  dom.memoryInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      addFromInput();
-    }
-  });
-}
-
-// Fuzzy similarity for catching near-duplicate memories (not just exact matches)
-function memoryNormalize(s) {
-  return s.replace(/[\s，。、,.;:!?！？「」“”"'()（）]/g, "").toLowerCase();
-}
-function memoryBigrams(s) {
-  const g = new Set();
-  if (s.length === 1) { g.add(s); return g; }
-  for (let i = 0; i < s.length - 1; i++) g.add(s.slice(i, i + 2));
-  return g;
-}
-function memoryIsSimilar(a, b) {
-  const na = memoryNormalize(a), nb = memoryNormalize(b);
-  if (!na || !nb) return false;
-  if (na === nb || na.includes(nb) || nb.includes(na)) return true;
-  const ga = memoryBigrams(na), gb = memoryBigrams(nb);
-  let inter = 0;
-  for (const x of ga) if (gb.has(x)) inter++;
-  return inter / (ga.size + gb.size - inter) >= 0.5;
-}
-
-// Extract durable facts from the current tab's conversation into memory
 // The gallery overlay: everything ever generated, read off disk (js/gallery.js).
 import("./gallery.js").then((g) => {
   g.setGalleryDeps({
@@ -669,101 +604,6 @@ import("./video-edit.js").then((ve) => ve.initVideoEditor());
 // Cmd+F find bar for the macOS app shell (WKWebView has none). Browsers keep
 // their own — this only exposes window.__hkOpenFind for the app menu to call.
 import("./find-bar.js").then((fb) => fb.initFindBar());
-
-if (dom.memoryExtractBtn) {
-  let extracting = false;
-  dom.memoryExtractBtn.addEventListener("click", async () => {
-    if (extracting) return;
-    const tab = getActiveTab();
-
-    // Build a plain transcript of the real conversation (skip commands/previews/summaries)
-    const transcript = (tab?.messages || [])
-      .filter((m) => (m.role === "user" || m.role === "assistant")
-        && !m.isFilePreview && !m.isCompactSummary
-        && m.content && !/^\/(memory|compact|title|clear|note|url|imagine|[01])(\s|$)/.test(m.content))
-      .slice(-40)
-      .map((m) => `${m.role === "user" ? "User" : "AI"}: ${m.content.slice(0, 600)}`)
-      .join("\n");
-
-    const flash = (key) => {
-      dom.memoryExtractBtn.textContent = t(key);
-      setTimeout(() => { dom.memoryExtractBtn.textContent = t("memory_extract"); }, 2500);
-    };
-
-    if (!transcript.trim()) {
-      flash("memory_extractEmpty");
-      return;
-    }
-
-    extracting = true;
-    dom.memoryExtractBtn.disabled = true;
-    dom.memoryExtractBtn.textContent = t("memory_extracting");
-
-    const existing = getMemories().map((m) => `- ${m.text}`).join("\n");
-    try {
-      const response = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: dom.modelSelect.value,
-          messages: [
-            { role: "system", content: getPrompt("memoryExtract") },
-            { role: "user", content: getPrompt("memoryExtractUser", existing, transcript) },
-          ],
-          options: { temperature: 0.3 },
-          timeout: getLlmTimeout(),
-        }),
-      });
-      if (!response.ok) throw new Error("request failed");
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let full = "";
-      const consume = (line) => {
-        if (!line.trim()) return;
-        try { full += JSON.parse(line).message?.content || ""; } catch {}
-      };
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-        for (const line of lines) consume(line);
-      }
-      buffer += decoder.decode();
-      if (buffer.trim()) consume(buffer);
-
-      // Strip any <think> reasoning, then parse one fact per line
-      const cleaned = full.replace(/<think>[\s\S]*?<\/think>/gi, "");
-      const facts = cleaned
-        .split("\n")
-        .map((l) => l.replace(/^[-*•\d.)\s]+/, "").trim())
-        .filter((l) => l.length > 1 && l.length < 300);
-
-      let added = 0;
-      for (const f of facts) {
-        const current = getMemories();
-        if (current.some((m) => m.text === f)) continue; // exact dup — skip silently
-        const similar = current.find((m) => memoryIsSimilar(m.text, f));
-        if (similar && !confirm(t("memory_dupConfirm", { existing: similar.text, fact: f }))) continue;
-        if (addMemory(f)) added++;
-      }
-      if (added > 0) {
-        dom.memoryExtractBtn.textContent = t("memory_extractDone", { count: added });
-        setTimeout(() => { dom.memoryExtractBtn.textContent = t("memory_extract"); }, 2500);
-      } else {
-        flash("memory_extractNone");
-      }
-    } catch {
-      flash("memory_extractNone");
-    } finally {
-      extracting = false;
-      dom.memoryExtractBtn.disabled = false;
-    }
-  });
-}
 
 // --- Proactive messages: reminder list + settings wiring + scheduler ---
 function renderReminderList() {
@@ -1344,6 +1184,9 @@ function draggedImageUrl(dt) {
 // gallery's own filename when there is one; selectFile() routes by mime, so an image
 // becomes a reference image and a clip becomes a staged source video.
 async function mediaUrlToFile(url, name) {
+  // An encrypted gallery item attached in a chat that is not encrypted gets filed again
+  // as a plain attachment — an unencrypted copy. Only on purpose.
+  if (isSealedMediaUrl(url) && !getActiveTab().vault && !confirm(t("vault_attachPlainConfirm"))) return null;
   const res = await fetch(url);
   const blob = await res.blob();
   const ext = (blob.type.split("/")[1] || "png").split("+")[0].replace("jpeg", "jpg");
@@ -1428,16 +1271,20 @@ dom.chatForm.addEventListener("drop", async (event) => {
 });
 
 // Clear chat button
-dom.clearChat.addEventListener("click", () => {
+dom.clearChat.addEventListener("click", async () => {
   // Wiping a conversation has no undo, and the button sits among export/import — one
   // slip and the whole thread is gone. Ask first, and say how much is at stake. An
   // empty chat has nothing to lose, so it just clears.
   const tab = getActiveTab();
   const n = (tab.messages || []).length;
-  if (n && !confirm(t("confirm_clearChat", { n }))) return;
+  // The chat's own pictures and clips (📎) go with what it showed — say so in the question.
+  const g = await import("./gallery.js");
+  if (n && !confirm(t("confirm_clearChat", { n }) + await g.chatOwnedNote(tab))) return;
+  const gone = tab.messages;
   tab.messages = [];
   saveChat();
   renderChat();
+  g.releaseTabMedia(tab.id, gone);
 });
 
 // Export chat
@@ -1501,7 +1348,7 @@ function downloadBlob(filename, content, mime) {
   URL.revokeObjectURL(url);
 }
 
-function exportJson(tab) {
+async function exportJson(tab) {
   const messages = tab.messages.map((msg) => {
     const m = { ...msg };
     // `id` is an internal runtime key (DOM diffing / upsert-by-id) with no meaning in
@@ -1529,11 +1376,18 @@ function exportJson(tab) {
   const cp = getCustomPreset(tab.personality);
   const payload = { title: tab.title, personality: cp ? cp.name : tab.personality };
   payload.messages = messages;
+  // Sticky notes travel WITH their whole ledgers, so the receipts in the bubbles (v4 →
+  // v5, Diff, Undo) still work wherever the file is imported.
+  if (Array.isArray(tab.stickyIds) && tab.stickyIds.length) {
+    payload.stickyIds = tab.stickyIds;
+    if (tab.stickyMuted?.length) payload.stickyMuted = tab.stickyMuted;
+    payload.stickies = await exportStickies(tab.stickyIds);
+  }
   const data = JSON.stringify(payload, null, 2);
   downloadBlob(`${tab.title || t("msg_defaultChatTitle")}.json`, data, "application/json");
 }
 
-function exportMarkdown(tab) {
+function exportMarkdown(tab, notes = []) {
   const { you, ai } = exportNames();
   const lines = [`# ${tab.title || t("msg_defaultChatTitle")}`, "", `*${exportTimeStr(Date.now())} · ${you} & ${ai}*`, ""];
   for (const m of tab.messages) {
@@ -1541,15 +1395,21 @@ function exportMarkdown(tab) {
     const who = m.role === "user" ? you : ai;
     const ts = m.timestamp ? ` · ${exportTimeStr(m.timestamp)}` : "";
     lines.push(`### ${who}${ts}`, "");
-    if (m.content) lines.push(m.content);
+    const body = m.role === "assistant" ? visibleText(m.content) : m.content;   // sticky tags out
+    if (body) lines.push(body);
     const imgs = exportImages(m);
     if (imgs.length) lines.push(`${m.content ? "\n" : ""}_${t("msg_exportImageCount", { n: imgs.length })}_`);
     lines.push("");
   }
+  // The notes themselves: the bubbles only say what changed in them.
+  if (notes.length) {
+    lines.push("---", "", `## ${t("sticky_exportHeading")}`, "");
+    for (const n of notes) lines.push(`### ${n.title || t("sticky_untitled")} (v${n.rev})`, "", n.content || "", "");
+  }
   downloadBlob(`${tab.title || t("msg_defaultChatTitle")}.md`, lines.join("\n"), "text/markdown");
 }
 
-function exportPdf(tab) {
+function exportPdf(tab, notes = []) {
   const { you, ai } = exportNames();
   const win = window.open("", "_blank");
   if (!win) { alert("Popup blocked — allow popups to export PDF."); return; }
@@ -1557,7 +1417,7 @@ function exportPdf(tab) {
     const who = m.role === "user" ? you : ai;
     const ts = m.timestamp ? exportTimeStr(m.timestamp) : "";
     const body = m.role === "assistant"
-      ? `<div class="body">${markdownToHtml(m.content || "")}</div>`
+      ? `<div class="body">${markdownToHtml(visibleText(m.content || ""))}</div>`
       : `<div class="body plain">${escapeHtml(m.content || "")}</div>`;
     const imgs = exportImages(m).map((s) => `<img src="${s}" />`).join("");
     return `<div class="msg ${m.role}"><div class="who">${escapeHtml(who)}<span class="ts">${ts}</span></div>${body}${imgs ? `<div class="imgs">${imgs}</div>` : ""}</div>`;
@@ -1577,7 +1437,12 @@ function exportPdf(tab) {
     table{border-collapse:collapse}td,th{border:1px solid #ddd;padding:4px 8px}
     @media print{.msg{background:#fff !important;border:1px solid #eee}}`;
   const pdfTitle = escapeHtml(tab.title || t("msg_defaultChatTitle"));
-  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${pdfTitle}</title><style>${css}</style></head><body><h1>${pdfTitle}</h1><div class="meta">${exportTimeStr(Date.now())} · ${escapeHtml(you)} &amp; ${escapeHtml(ai)}</div>${rows}<script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>`);
+  // The sticky notes themselves (the bubbles only say what changed in them).
+  const notesHtml = notes.length
+    ? `<h2>${escapeHtml(t("sticky_exportHeading"))}</h2>` + notes.map((n) =>
+        `<div class="msg"><div class="who">${escapeHtml(n.title || t("sticky_untitled"))}<span class="ts">v${n.rev}</span></div><div class="body">${markdownToHtml(n.content || "")}</div></div>`).join("")
+    : "";
+  win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${pdfTitle}</title><style>${css}</style></head><body><h1>${pdfTitle}</h1><div class="meta">${exportTimeStr(Date.now())} · ${escapeHtml(you)} &amp; ${escapeHtml(ai)}</div>${rows}${notesHtml}<script>window.onload=function(){setTimeout(function(){window.print();},300);};<\/script></body></html>`);
   win.document.close();
 }
 
@@ -1594,10 +1459,13 @@ function exportPdf(tab) {
     if (!fmt) return;
     exportMenu.hidden = true;
     const tab = getActiveTab();
-    materializeTab(tab).then((full) => {
-      if (fmt === "md") exportMarkdown(full);
-      else if (fmt === "pdf") exportPdf(full);
-      else if (fmt === "json") exportJson(full);
+    if (isSealedTab(tab)) { openUnlockDialog(); return; }
+    // An export is a plain file wherever it ends up — say so before writing one.
+    if (tab.vault && !confirm(t("vault_exportConfirm"))) return;
+    Promise.all([materializeTab(tab), fmt === "json" ? [] : stickyNotesForExport(tab).catch(() => [])]).then(([full, notes]) => {
+      if (fmt === "md") exportMarkdown(full, notes);
+      else if (fmt === "pdf") exportPdf(full, notes);
+      else if (fmt === "json") return exportJson(full);
     });
   });
   document.addEventListener("click", (e) => {
@@ -1693,6 +1561,14 @@ document.querySelector("#importChat").addEventListener("change", async (event) =
       const resolved = resolveImportedPersonality(data.personality);
       const tab = createTab(data.title || t("msg_importedChatTitle"), messages, resolved.personality);
       if (resolved.persona != null) tab.persona = resolved.persona;
+      // Sticky notes: recreate them here (the chat's own notes as new notes of this tab;
+      // a shared note already on disk is reused, a diverged copy gets a new id), then
+      // point the tab, the receipts and the tags in the replies at them.
+      if (Array.isArray(data.stickyIds) && data.stickyIds.length) {
+        tab.stickyIds = [...data.stickyIds];
+        if (Array.isArray(data.stickyMuted) && data.stickyMuted.length) tab.stickyMuted = [...data.stickyMuted];
+        if (Array.isArray(data.stickies)) remapStickyIds(tab, await importStickies(data.stickies, { tabId: tab.id }));
+      }
       state.tabs.unshift(tab);
     } catch (e) {
       const msgEl = document.createElement("div");
@@ -1724,7 +1600,7 @@ document.querySelector("#importChat").addEventListener("change", async (event) =
 const DOC_EXTENSIONS = [".pdf", ".docx", ".pptx", ".eml", ".txt", ".md", ".markdown"];
 
 // Server-side parsing capabilities (detected at startup)
-let serverCapabilities = { pandoc: false, mineru: false, unlimitedOcr: false };
+let serverCapabilities = { pandoc: false, mineru: false };
 async function fetchCapabilities() {
   try {
     const r = await fetch("/api/parse-file/capabilities");
@@ -1739,39 +1615,31 @@ async function fetchCapabilities() {
 }
 fetchCapabilities();
 
-// Show the "PDF import engine" picker only when a server-side PDF engine exists, and
-// reveal each engine option per capability. With no server engine there's only pdf.js
-// (client fallback) → nothing to choose, so the whole control stays hidden.
+// Show the "PDF import engine" picker only when MinerU is available. Without it there's
+// only pdf.js (client fallback) → nothing to choose, so the whole control stays hidden.
 function syncPdfEngineOptions() {
-  const m = !!serverCapabilities.mineru, u = !!serverCapabilities.unlimitedOcr;
+  const m = !!serverCapabilities.mineru;
   if (dom.pdfEngineOptMineru) dom.pdfEngineOptMineru.hidden = !m;
-  if (dom.pdfEngineOptUnlimited) dom.pdfEngineOptUnlimited.hidden = !u;
-  if (dom.pdfEngineLabel) dom.pdfEngineLabel.hidden = !(m || u);
+  if (dom.pdfEngineLabel) dom.pdfEngineLabel.hidden = !m;
   // Resolve the effective selection. The intended default is MinerU, but in WKWebView
   // the `selected hidden` MinerU <option> falls through to the first VISIBLE option
   // (pdf.js) at load — so the value can't be trusted as a deliberate choice. Unless the
-  // user EXPLICITLY picked an engine (flag set in the change handler), default to the
-  // best available SERVER engine; otherwise a chat-attached PDF would silently use
+  // user EXPLICITLY picked an engine (flag set in the change handler), default to
+  // MinerU when it's available; otherwise a chat-attached PDF would silently use
   // text-only pdf.js and never call MinerU. A still-valid explicit choice is honored.
   if (dom.pdfEngineSelect) {
-    const valid = (e) => (e === "mineru" && m) || (e === "unlimited" && u) || e === "pdfjs";
+    const valid = (e) => (e === "mineru" && m) || e === "pdfjs";
     let userPicked = false;
     try { userPicked = localStorage.getItem(PDF_ENGINE_PICKED_KEY) === "1"; } catch {}
     const v = dom.pdfEngineSelect.value;
-    if (!(userPicked && valid(v))) dom.pdfEngineSelect.value = m ? "mineru" : (u ? "unlimited" : "pdfjs");
+    if (!(userPicked && valid(v))) dom.pdfEngineSelect.value = m ? "mineru" : "pdfjs";
   }
 }
 
 // Resolve the user's PDF-engine preference against what the server actually offers.
 // Default (and unknown prefs, e.g. a legacy "auto") behave as MinerU.
 function pickPdfEngine(pref, caps) {
-  const m = !!caps.mineru, u = !!caps.unlimitedOcr;
-  switch (pref) {
-    case "unlimited": return u ? "unlimited" : "pdfjs";
-    case "pdfjs":     return "pdfjs";
-    case "mineru":
-    default:          return m ? "mineru" : "pdfjs";
-  }
+  return pref !== "pdfjs" && caps.mineru ? "mineru" : "pdfjs";
 }
 function currentPdfEngine() {
   return pickPdfEngine(dom.pdfEngineSelect?.value || "mineru", serverCapabilities);
@@ -1813,6 +1681,10 @@ function getStagedImages() {
 // multi-image model takes priority (it works even with no images staged),
 // then any staged image (single-edit hint), else the default placeholder.
 export function applyInputPlaceholder() {
+  // A pinned or sealed (encrypted, locked) chat keeps its own "can't type here" text —
+  // updateLockedState owns the composer then.
+  const cur = getActiveTab();
+  if (cur && (cur.locked || isSealedTab(cur))) { updateLockedState(); return; }
   const v = dom.comfyModelSelect?.value;
   const isMulti = !!(v && state.comfyMultiImageModels && state.comfyMultiImageModels.has(v));
   const isMesh = !!(v && state.comfyMeshModels && state.comfyMeshModels.has(v));
@@ -2425,14 +2297,11 @@ async function selectMultipleFiles(files) {
   }
 }
 
-async function tryServerParse(file, onProgress = null, pdfEngine = null) {
+async function tryServerParse(file, onProgress = null) {
   try {
     const formData = new FormData();
     formData.append("file", file);
-    // Tell the server which PDF engine to use (mineru | unlimited); absent → server default.
-    const headers = (pdfEngine === "mineru" || pdfEngine === "unlimited")
-      ? { "x-pdf-engine": pdfEngine } : {};
-    const response = await fetch("/api/parse-file", { method: "POST", body: formData, headers });
+    const response = await fetch("/api/parse-file", { method: "POST", body: formData });
 
     const contentType = response.headers.get("content-type") || "";
 
@@ -2553,19 +2422,18 @@ async function parseAndSendFile(content, fileInfo) {
       let serverResult = null;
 
       if (ext === ".pdf") {
-        // pdfjs → client text-only fallback below; mineru/unlimited → server parse.
+        // pdfjs → client text-only fallback below; mineru → server parse.
         const engine = currentPdfEngine();
-        if (engine === "mineru" || engine === "unlimited") {
-          serverResult = await tryServerParse(rawFile, null, engine);
-          // The user explicitly chose an OCR engine (MinerU / Unlimited-OCR). On failure
+        if (engine === "mineru") {
+          serverResult = await tryServerParse(rawFile);
+          // The user explicitly chose an OCR engine (MinerU). On failure
           // or timeout, DON'T silently fall back to pdf.js text-only — that drops every
           // figure and hides the failure. Surface the error and stop.
           if (!serverResult) {
             pending.remove();
-            const label = engine === "mineru" ? "MinerU" : "Unlimited-OCR";
             const msgEl = document.createElement("div");
             msgEl.className = "message system";
-            msgEl.textContent = t("msg_ocrFailed", { label });
+            msgEl.textContent = t("msg_ocrFailed", { label: "MinerU" });
             dom.messagesEl.appendChild(msgEl);
             dom.messagesEl.scrollTop = dom.messagesEl.scrollHeight;
             return;
@@ -2708,9 +2576,9 @@ async function parseDocumentHeadless(fileB64, name, ext, content, onProgress) {
     let chosenOcr = "";
     if (ext === ".pdf") {
       const engine = currentPdfEngine();
-      if (engine === "mineru" || engine === "unlimited") {
-        chosenOcr = engine === "mineru" ? "MinerU" : "Unlimited-OCR";
-        serverResult = await tryServerParse(rawFile, onProgress, engine);
+      if (engine === "mineru") {
+        chosenOcr = "MinerU";
+        serverResult = await tryServerParse(rawFile, onProgress);
       }
     } else if ((ext === ".docx" || ext === ".pptx") && serverCapabilities.pandoc) {
       serverResult = await tryServerParse(rawFile, onProgress);
@@ -3223,6 +3091,16 @@ initPanelResize();
 // Selection toolbar for highlighting / annotating message text.
 initHighlightUI();
 
+// Sticky notes: the dock right of the chat + the 🗒️ composer toggle (js/sticky-dock.js).
+setStickyDockDeps({ renderChat, saveChat, retryReply: retryReplyAt });
+initStickyDock();
+
+// Encrypted chats: the 🔐 button, and — when this browser still holds an unlocked
+// session — the sealed tabs' content. Not awaited: a slow status call must not hold up
+// the first paint (sealed tabs render as a lock screen until it answers).
+setVaultDeps({ renderChat });
+initVault().catch((e) => console.warn("[vault] init failed:", e));
+
 // Initial render
 saveTabs();
 renderTabs();
@@ -3252,6 +3130,7 @@ loadComfyModels()
       .catch((e) => console.warn("[bg-jobs] worker restore failed:", e))
       .finally(() => {
         refreshBgWorkers();   // ping each worker → online + per-endpoint model list
+        populateVoiceList();  // now that the workers are known: Breeze voices live on one of them
         connectServerQueue(); // Option B: SSE — must be live before restore so reconnects resolve from the snapshot
         restoreBgJobsOnLoad().catch((e) => console.warn("[bg-jobs] restore failed:", e));
       });

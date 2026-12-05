@@ -7,6 +7,7 @@ import { getLlmTimeout } from './context-meter.js';
 import { saveChat } from './settings.js';
 import { getActiveTab } from './tabs.js';
 import { t, getPrompt } from './i18n.js';
+import { visibleText } from './sticky-protocol.js';
 
 let _renderChat = null;
 export function setRenderChat(fn) { _renderChat = fn; }
@@ -38,7 +39,8 @@ export async function translateMessage(index, lang = "en") {
         model: dom.modelSelect.value,
         messages: [
           { role: "system", content: getPrompt("translator", targetLang) },
-          { role: "user", content: message.content },
+          // A reply's sticky-note tags are not text to translate (their notes live elsewhere).
+          { role: "user", content: message.role === "assistant" ? visibleText(message.content) : message.content },
         ],
         options: { temperature: 0.3 },
         timeout: getLlmTimeout(),

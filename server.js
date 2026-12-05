@@ -38,6 +38,7 @@ process.on("uncaughtException", (err) => {
 const http = require("http");
 const config = require("./server/config");
 const { sendJson, serveStatic, readBody } = require("./server/utils");
+const { refusalReason, detectTailnetName } = require("./server/request-guard");   // Host/Origin check on every request
 const { proxyOllamaChat, proxyOllamaTags, proxyOllamaShow } = require("./server/chat");
 const claude = require("./server/claude");
 const openai = require("./server/openai");
@@ -63,14 +64,32 @@ const gallery = require("./server/gallery"); // on-disk home for generated/uploa
 const { handleVideoEdit, handleGrabFrame } = require("./server/video-edit"); // trim/concat gallery clips locally (ffmpeg)
 const skills = require("./server/skills");   // model prompt-writing guides for /skill
 const feeds = require("./server/feeds");    // news-feeds.md: news subscription library
+const comfyRelay = require("./server/comfy-relay"); // ComfyUI progress socket + Stop, bridged same-origin
+const stickies = require("./server/stickies");    // sticky notes: shared Markdown docs the AI edits in place
+const vault = require("./server/vault");          // encryption.md: keyring, unlock sessions, sealed files
+const vaultTabs = require("./server/vault-tabs"); // encrypted chat tabs
 
 console.log("[hey-koko] All modules loaded, starting server...");
 
 const server = http.createServer((req, res) => {
+  // DNS rebinding + CSRF guard (server/request-guard.js): before anything else.
+  const refused = refusalReason(req);
+  if (refused) {
+    sendJson(res, 403, { error: refused });
+    return;
+  }
+
   // Health check endpoint
   if (req.method === "GET" && req.url === "/health") {
     sendJson(res, 200, { status: "ok" });
     return;
+  }
+
+  // Encryption (server/vault*.js): unlock/lock, encrypted tabs.
+  if (req.url.startsWith("/api/vault/")) {
+    if (vault.handle(req, res)) return;
+    if (vaultTabs.handle(req, res)) return;
+    if (stickies.vaultHandle(req, res)) return;   // encrypted sticky notes ("v…")
   }
 
   if (req.method === "POST" && req.url === "/api/chat") {
@@ -365,8 +384,8 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (req.method === "GET" && req.url === "/api/tts-voices") {
-    listTtsVoices(res);
+  if (req.method === "GET" && (req.url === "/api/tts-voices" || req.url.startsWith("/api/tts-voices?"))) {
+    listTtsVoices(req, res);
     return;
   }
 
@@ -599,6 +618,12 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // Sticky notes (server/stickies.js): GET/POST /api/stickies, GET/PUT/PATCH /api/stickies/:id,
+  // GET …/history, GET …/rev/:n, POST …/restore.
+  if (req.url === "/api/stickies" || req.url.startsWith("/api/stickies/") || req.url.startsWith("/api/stickies?")) {
+    if (stickies.handle(req, res)) return;
+  }
+
   // Gallery: on-disk home of every generated/uploaded artifact (server/gallery.js).
   if (req.method === "GET" && req.url.startsWith("/api/gallery/list")) { gallery.handleList(req, res); return; }
   if (req.method === "GET" && req.url.startsWith("/api/gallery/entry")) { gallery.handleEntry(req, res); return; }
@@ -616,6 +641,11 @@ const server = http.createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/gallery/compact") { gallery.handleCompact(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/import") { gallery.handleImport(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/upload") { gallery.handleUpload(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/seal") { gallery.handleSeal(req, res); return; }
+  if (req.method === "GET" && req.url.startsWith("/api/gallery/owned")) { gallery.handleOwned(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/claim") { gallery.handleClaim(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/unclaim") { gallery.handleUnclaim(req, res); return; }
+  if (req.method === "POST" && req.url === "/api/gallery/release") { gallery.handleRelease(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/reveal") { gallery.handleReveal(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/rename") { gallery.handleRename(req, res); return; }
   if (req.method === "POST" && req.url === "/api/gallery/hide") { gallery.handleHide(req, res); return; }
@@ -628,6 +658,9 @@ const server = http.createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/video-edit") { handleVideoEdit(req, res); return; }
   // One still out of one clip (first / playhead / last), filed into the gallery.
   if (req.method === "POST" && req.url === "/api/video-edit/frame") { handleGrabFrame(req, res); return; }
+
+  // The Stop button's ComfyUI /interrupt, sent from here (server/comfy-relay.js).
+  if (req.method === "POST" && req.url === "/api/comfy-interrupt") { comfyRelay.handleInterrupt(req, res); return; }
 
   if (req.method === "GET" && req.url.startsWith("/vendor/")) {
     vendor.serveVendor(req, res);   // disk first, else checksum-verified CDN fallback
@@ -643,8 +676,18 @@ const server = http.createServer((req, res) => {
   res.end("Method not allowed");
 });
 
+// WebSocket upgrades: the page's ComfyUI progress/preview socket (/api/comfy-ws) is relayed
+// to ComfyUI from here; every other upgrade is refused.
+server.on("upgrade", (req, socket, head) => {
+  // Same Host check as plain requests: a rebinding page is "same-origin" with itself, so
+  // the relay's own Origin==Host test alone would let it through.
+  if (refusalReason(req)) { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"); return; }
+  comfyRelay.handleUpgrade(req, socket, head);
+});
+
 server.listen(config.PORT, "127.0.0.1", () => {
   console.log(`Local AI companion: http://127.0.0.1:${config.PORT}`);
+  detectTailnetName();   // lets the iPad's `tailscale serve` Host through the request guard
   console.log(`Ollama endpoint: ${config.ollamaUrl}`);
   // Learn the locally-installed model names now, so a message that arrives before the
   // first /api/models poll still routes to Ollama rather than by name-prefix guess.

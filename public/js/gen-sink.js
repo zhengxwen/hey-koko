@@ -12,6 +12,8 @@
 // state.imageGenAbortController directly — that's what keeps foreground behavior
 // byte-for-byte identical while a background run quietly goes elsewhere.
 import { state } from './state.js';
+import { holdPlacement } from './vault.js';   // encryption.md
+import { genId } from './utils.js';
 import {
   pendingGenStart, pendingGenSetLabel, pendingGenSetEnhanced, pendingGenAddImage,
   pendingGenSetProgress, pendingGenSetPreview, pendingGenSetEta,
@@ -48,6 +50,8 @@ export function foregroundSink({ tabId, insertIndex, setGenerating, renderChat, 
     place(msg) {
       const tab = getTab(tabId);
       if (!tab) return;
+      // The chat is encrypted and locked right now: hold the bubble until the unlock.
+      if (holdPlacement(tabId, msg.id || genId(), msg)) return;
       if (insertIndex >= 0 && insertIndex <= tab.messages.length) tab.messages.splice(insertIndex, 0, msg);
       else tab.messages.push(msg);
       saveChat();

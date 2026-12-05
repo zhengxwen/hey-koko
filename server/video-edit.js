@@ -40,6 +40,7 @@ const os = require("os");
 const crypto = require("crypto");
 const { spawn } = require("child_process");
 const gallery = require("./gallery");
+const vault = require("./vault");   // encryption.md: sealed clips are edited in the vault's temp area
 const http = require("http");
 const config = require("./config");
 const comfy = require("./comfy");
@@ -89,7 +90,18 @@ function audioCodecOfFile(file) {
 
 // Resolve and validate the request into concrete clips with absolute paths, real
 // durations, and clamped trim points. Throws with a user-readable message.
-async function resolveClips(clips) {
+// A sealed (encrypted-chat) clip is decrypted into the vault's temp area for ffmpeg;
+// `plainTemps` collects those copies for the caller's cleanup.
+function plainCopyOf(id, plainTemps) {
+  const abs = gallery.absPathOf(id);
+  if (!gallery.isSealed(id)) return abs;
+  const tmp = path.join(vault.tmpDir(), `${crypto.randomBytes(8).toString("hex")}${path.extname(abs)}`);
+  fs.writeFileSync(tmp, gallery.readMedia(id), { mode: 0o600 });
+  plainTemps.push(tmp);
+  return tmp;
+}
+
+async function resolveClips(clips, plainTemps = []) {
   if (!Array.isArray(clips) || !clips.length) throw new Error("no clips");
   if (clips.length > MAX_CLIPS) throw new Error(`too many clips (max ${MAX_CLIPS})`);
   const resolved = [];
@@ -98,8 +110,8 @@ async function resolveClips(clips) {
     const e = gallery.get(id);
     if (!e) throw new Error(`not in gallery: ${id}`);
     if (e.kind !== "video") throw new Error(`not a video: ${id}`);
-    const abs = gallery.absPathOf(id);
-    if (!abs || !fs.existsSync(abs)) throw new Error(`file missing: ${id}`);
+    if (!fs.existsSync(gallery.absPathOf(id) || "")) throw new Error(`file missing: ${id}`);
+    const abs = plainCopyOf(id, plainTemps);
     let { fps, length, width, height } = e;
     if (!(fps > 0) || !(length > 0) || !(width > 0) || !(height > 0)) {
       const s = await gallery.probeSpecs(abs);
@@ -115,7 +127,7 @@ async function resolveClips(clips) {
     if (inS < 0 || !(outS > inS) || inS >= dur) throw new Error(`bad trim on ${id}: ${inS}–${outS} (clip is ${dur.toFixed(2)}s)`);
     const out = Math.min(outS, dur);
     resolved.push({
-      id, abs, fps, width, height, dur,
+      id, abs, fps, width, height, dur, sealed: !!e.sealed,
       in: inS, out, len: out - inS,
       // A whisker off either end is "not trimmed": ledger durations are derived and
       // a browser's duration can differ from ffprobe's by a frame.
@@ -215,7 +227,13 @@ async function enhanceOneClip(srcPath, src, target, opts, outPath, signal) {
 // handed to it verbatim — those names belong to /api/comfy-generate, not to this file.
 // `onProgress(stage, progress)` fires between ffmpeg runs. Returns { id, entry, codec }.
 async function editVideo(spec, onProgress = () => {}, signal) {
-  const clips = await resolveClips(spec.clips);
+  const plainTemps = [];
+  try { return await editVideoInner(spec, onProgress, signal, plainTemps); }
+  finally { for (const f of plainTemps) fsp.unlink(f).catch(() => {}); }
+}
+
+async function editVideoInner(spec, onProgress, signal, plainTemps) {
+  const clips = await resolveClips(spec.clips, plainTemps);
   const audioMode = ["keep", "mute", "track"].includes(spec.audio) ? spec.audio : "keep";
   // H.265 unless asked otherwise: same default as the ⚙ render switch, and the reason is
   // the same — half the bytes for the same picture. It needs Apple's hardware encoder and
@@ -241,8 +259,9 @@ async function editVideo(spec, onProgress = () => {}, signal) {
     const id = String(spec.audioId || "");
     const e = gallery.get(id);
     if (!e) throw new Error(`audio track not in gallery: ${id}`);
-    const abs = gallery.absPathOf(id);
-    if (!abs || !fs.existsSync(abs)) throw new Error(`audio track file missing: ${id}`);
+    if (!fs.existsSync(gallery.absPathOf(id) || "")) throw new Error(`audio track file missing: ${id}`);
+    const abs = plainCopyOf(id, plainTemps);
+    if (e.sealed) clips.donorSealed = true;
     if (!(await audioCodecOfFile(abs))) throw new Error(`no audio stream in: ${id}`);
     donor = abs;
   }
@@ -286,7 +305,11 @@ async function editVideo(spec, onProgress = () => {}, signal) {
   let enhanceNote = null;   // first AI-pass failure, reported rather than swallowed
 
   const uid = crypto.randomUUID();
-  const tmp = (name) => path.join(os.tmpdir(), `hk_vedit_${uid}_${name}`);
+  // Anything encrypted in, everything encrypted out — and the intermediates stay in the
+  // vault's temp area (no backups, swept on lock) rather than the system temp dir.
+  const sealedJob = clips.some((c) => c.sealed) || !!clips.donorSealed;
+  const tmpRoot = sealedJob ? vault.tmpDir() : os.tmpdir();
+  const tmp = (name) => path.join(tmpRoot, `hk_vedit_${uid}_${name}`);
   const segPaths = clips.map((_, i) => tmp(`${String(i).padStart(3, "0")}.mp4`));
   const cutPaths = clips.map((_, i) => tmp(`cut${String(i).padStart(3, "0")}.mp4`));
   const enhPaths = clips.map((_, i) => tmp(`enh${String(i).padStart(3, "0")}.mp4`));
@@ -507,7 +530,7 @@ async function editVideo(spec, onProgress = () => {}, signal) {
         model: "video-edit", modelId: "video-edit",
         fps: specs.fps, length: specs.length, width: specs.width, height: specs.height,
         conversationId: spec.conversationId, msgId: spec.msgId,
-        dedup: false,
+        dedup: false, sealed: sealedJob,
         params: { edit: {
           clips: clips.map((c) => ({ id: c.id, inSec: c.in, outSec: c.out })),
           codec: actualCodec, crf, audio: audioMode,
@@ -546,8 +569,13 @@ async function grabFrame(spec, signal) {
   const id = String((spec && spec.id) || "");
   const entry = gallery.get(id);
   if (!entry || entry.kind !== "video") throw new Error("not a gallery video");
-  const abs = gallery.absPathOf(id);
-  if (!abs || !fs.existsSync(abs)) throw new Error("the clip file is missing");
+  if (!fs.existsSync(gallery.absPathOf(id) || "")) throw new Error("the clip file is missing");
+  const plainTemps = [];
+  try { return await grabFrameFrom(spec, signal, id, entry, plainCopyOf(id, plainTemps)); }
+  finally { for (const f of plainTemps) fsp.unlink(f).catch(() => {}); }
+}
+
+async function grabFrameFrom(spec, signal, id, entry, abs) {
 
   // Which frame is meant is decided HERE, in frames, not by handing ffmpeg a raw
   // timestamp: `-ss` returns the first frame at or after the mark, so a playhead sitting
@@ -567,7 +595,7 @@ async function grabFrame(spec, signal) {
   } else if (!atEnd && spec.before) {
     at = Math.max(0, want - 0.04);   // no fps in the ledger: a frame is at most ~1/25s
   }
-  const out = path.join(os.tmpdir(), `hk-frame-${crypto.randomBytes(6).toString("hex")}.png`);
+  const out = path.join(entry.sealed ? vault.tmpDir() : os.tmpdir(), `hk-frame-${crypto.randomBytes(6).toString("hex")}.png`);
   // Note the missing -frames:v on the tail read: capping it at one frame would keep the
   // FIRST frame of the last second, which is the opposite of what is wanted.
   let ok = atEnd
@@ -592,7 +620,7 @@ async function grabFrame(spec, signal) {
         // along: re-running it would produce a video, not this image.
         prompt: entry.prompt,
         conversationId: entry.conversationId,
-        dedup: false,
+        dedup: false, sealed: !!entry.sealed,
         params: { frame: { from: id, at: atEnd ? "end" : Number(at.toFixed(3)) } },
       },
     });
@@ -615,7 +643,7 @@ async function handleGrabFrame(req, res) {
     return;
   }
   const ctrl = new AbortController();
-  req.on("close", () => ctrl.abort());
+  res.on("close", () => { if (!res.writableFinished) ctrl.abort(); });   // not req: readBody already closed it
   try {
     sendJson(res, 200, await grabFrame(body, ctrl.signal));
   } catch (e) {
@@ -640,7 +668,7 @@ async function handleVideoEdit(req, res) {
 
   res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" });
   const ctrl = new AbortController();
-  req.on("close", () => ctrl.abort());
+  res.on("close", () => { if (!res.writableFinished) ctrl.abort(); });   // not req: readBody already closed it
   const send = (obj) => { try { res.write(JSON.stringify(obj) + "\n"); } catch { /* client gone */ } };
   try {
     // ffmpeg ticks several times a second; the drawer shows whole percents. Emit only

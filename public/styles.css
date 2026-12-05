@@ -373,20 +373,17 @@ body.isResizingPanel {
    A horizontal bar can appear here even though only overflow-y is set: per spec, when
    one axis is `auto` the other's `visible` computes to `auto` too. It is left scrollable
    (rather than hidden) so an over-wide control stays reachable — just not visible. */
-.panelTabContent.isActive,
-.memoryList {
+.panelTabContent.isActive {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
 
-.panelTabContent.isActive::-webkit-scrollbar,
-.memoryList::-webkit-scrollbar {
+.panelTabContent.isActive::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
-.panelTabContent.isActive::-webkit-scrollbar-thumb,
-.memoryList::-webkit-scrollbar-thumb {
+.panelTabContent.isActive::-webkit-scrollbar-thumb {
   background: transparent;
   border-radius: 4px;
   /* Inset the thumb so it reads as a slim overlay rather than a full-width bar. */
@@ -394,13 +391,11 @@ body.isResizingPanel {
   background-clip: padding-box;
 }
 
-.panel:hover .panelTabContent.isActive,
-.panel:hover .memoryList {
+.panel:hover .panelTabContent.isActive {
   scrollbar-color: var(--line) transparent;
 }
 
-.panel:hover .panelTabContent.isActive::-webkit-scrollbar-thumb,
-.panel:hover .memoryList::-webkit-scrollbar-thumb {
+.panel:hover .panelTabContent.isActive::-webkit-scrollbar-thumb {
   background: var(--line);
   background-clip: padding-box;
 }
@@ -2990,6 +2985,12 @@ button.secondary:disabled {
   font-weight: 750;
 }
 
+/* More Options → "Show translate buttons", off by default (settings.js
+   applyTranslateBtnsVisibility). */
+body:not(.showTranslateBtns) .messageAction.translateMessage {
+  display: none;
+}
+
 .stopTranslateBtn {
   background: var(--rose);
   color: #fff;
@@ -3519,9 +3520,32 @@ button.secondary:disabled {
   top: 6px;
   left: 90px;
 }
+/* 📎 "this chat's own": beside 🎨 (pictures) / right of ✂️ (clips) while the file is in
+   the gallery. Once the chat owns it there is no gallery tile for 🎨 to show, so 🎨 goes
+   and 📎 takes its corner, lit and always visible — like a score, it is information. */
+.mediaOwnBtn {
+  position: absolute;
+  top: 6px;
+  left: 34px;
+}
+.videoWrapper .mediaOwnBtn {
+  left: 118px;
+}
+.mediaOwnBtn.isOn {
+  left: 6px;
+}
+.videoWrapper .mediaOwnBtn.isOn {
+  left: 62px;
+}
+/* display:grid below would beat [hidden] (the recurring trap) — say it outright. */
+.mediaGalleryBtn[hidden],
+.mediaOwnBtn[hidden] {
+  display: none;
+}
 .mediaRateBtn,
 .mediaGalleryBtn,
 .mediaFileBtn,
+.mediaOwnBtn,
 .mediaCutBtn {
   z-index: 2;
   height: 22px;
@@ -3549,8 +3573,20 @@ button.secondary:disabled {
 .videoWrapper:hover .mediaGalleryBtn,
 .videoWrapper:hover .mediaFileBtn,
 .videoWrapper:hover .mediaCutBtn,
+.imageWrapper:hover .mediaOwnBtn,
+.videoWrapper:hover .mediaOwnBtn,
+.mediaOwnBtn.isOn,
 .mediaRateBtn.isRated {
   opacity: 1;
+}
+/* A light chip with a blue ring, not a blue fill: the 📎 glyph is grey metal and all but
+   disappears on a saturated background. */
+.mediaOwnBtn.isOn {
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 0 0 2px rgba(52, 112, 196, 0.95);
+}
+.mediaOwnBtn.isStatic {
+  cursor: default;
 }
 .mediaRateBtn.isRated {
   background: rgba(240, 164, 23, 0.92);
@@ -3560,6 +3596,7 @@ button.secondary:disabled {
 .mediaRateBtn:hover,
 .mediaGalleryBtn:hover,
 .mediaFileBtn:hover,
+.mediaOwnBtn:not(.isStatic):hover,
 .mediaCutBtn:hover {
   background: var(--accent);
   color: #fff;
@@ -3828,7 +3865,9 @@ button.secondary:disabled {
   margin: 14px 0;
 }
 
-/* Long-term memory manager */
+/* Long-term memory: the panel shows a header + "Manage… (N)"; the list lives in the
+   dialog (memory-dialog.js, .memoryDlg* below). .memoryEmpty / .memoryItem* are shared
+   by that dialog, and .memoryEmpty / .memoryItemDelete by the reminder list too. */
 .memorySetting {
   display: flex;
   flex-direction: column;
@@ -3849,19 +3888,15 @@ button.secondary:disabled {
   font-size: 15px;
 }
 
-.memoryExtractBtn {
+.memoryManageBtn {
   flex: 0 0 auto;
   min-height: 0;
   font-size: 12px;
   padding: 4px 10px;
 }
 
-.memoryList {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  max-height: 160px;
-  overflow-y: auto;
+.memorySetting .hint {
+  margin: 0;
 }
 
 .memoryEmpty {
@@ -3906,26 +3941,6 @@ button.secondary:disabled {
 .memoryItemDelete:hover {
   background: var(--rose, #f5d78e);
   color: #fff;
-}
-
-.memoryAddRow {
-  display: flex;
-  gap: 6px;
-  align-items: stretch;
-}
-
-.memoryAddRow input {
-  flex: 1;
-  min-width: 0;
-  padding: 6px 10px;
-  font-size: 13px;
-}
-
-.memoryAddRow button {
-  flex: 0 0 auto;
-  min-height: 0;
-  padding: 6px 14px;
-  font-size: 13px;
 }
 
 /* Proactive messages */
@@ -7862,6 +7877,29 @@ body.isResizingComposer {
 }
 .toolsDlgMini:disabled { opacity: 0.45; cursor: default; }
 
+/* Long-term memory dialog (memory-dialog.js) — reuses the zotero modal chrome; add row
+   on top, one scrolling list, count + "Extract from chat" in the footer. Rows reuse
+   .memoryItem / .memoryItemText / .memoryItemDelete. Height hugs the content. */
+.memoryDlg { width: min(560px, 94vw); height: auto; max-height: 86vh; }
+.memoryDlgAdd { display: flex; gap: 8px; padding: 12px 16px 0; }
+/* class beats the global `input{width:100%}` element rule → sizes cleanly inside the flex row */
+.memoryDlgInput { width: auto; flex: 1; min-width: 0; padding: 7px 10px; font-size: 13px; }
+.memoryDlgAddBtn { flex: 0 0 auto; min-height: 0; padding: 0 16px; font-size: 13px; }
+.memoryDlgHint { margin: 8px 16px 4px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+.memoryDlgBody { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 16px 14px; }
+.memoryDlgList { display: flex; flex-direction: column; gap: 5px; }
+.memoryDlg .memoryItem { align-items: flex-start; padding: 5px 6px 5px 10px; font-size: 13.5px; line-height: 1.45; }
+.memoryDlg .memoryItemText { padding: 1px 0; border-radius: 4px; }
+.memoryDlg .memoryItemText:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.memoryDlg .memoryItemDelete { margin-top: 1px; }
+/* Inline editor: sits exactly where the text was, so editing doesn't jump the row. */
+.memoryItemEdit {
+  flex: 1; min-width: 0; resize: none; overflow: hidden;
+  padding: 1px 4px; margin: 0 -4px; border-radius: 4px;
+  font: inherit; line-height: inherit; background: var(--input-bg);
+}
+.memoryDlg .zoteroImportFoot .toolsDlgMini { white-space: nowrap; }
+
 /* News feed subscription manager (news-feeds.md P3) — reuses the zotero modal chrome
    (.zoteroImportOverlay/.zoteroImportDialog/head/foot), adds a management list + add row. */
 .feedMgrDialog { width: min(720px, 94vw); height: min(600px, 88vh); }
@@ -9674,6 +9712,7 @@ body.isResizingComposer {
 [data-mode="dark"] .videoVolume,
 [data-mode="dark"] .audioDownloadBtn,
 [data-mode="dark"] .mediaGalleryBtn,
+[data-mode="dark"] .mediaOwnBtn,
 [data-mode="dark"] .mediaCutBtn,
 [data-mode="dark"] .mediaFileBtn,
 [data-mode="dark"] .mediaRateBtn:not(.isRated),
@@ -9763,4 +9802,417 @@ body.isResizingComposer {
 .boxRow .boxDel {
   flex: 0 0 auto;
   padding: 4px 10px;
+}
+
+/* ===== Touch screens (iPad) =====================================================
+   No pointer can hover there, so every control that waits for :hover above would stay
+   invisible until the user happened to tap its container first. Show those controls in
+   their hovered state instead — each selector below is a hover rule above with :hover
+   taken out, and keeps that rule's value (state classes such as .isLocked/.isCopied that
+   already raise opacity are excluded). Only opacity/display is set, so the rules that
+   hide a control outright (folded or locked bubbles) still win. A device whose primary
+   pointer can hover (mouse, trackpad) does not match this block and keeps the desktop
+   behavior. */
+@media (hover: none) {
+  .chatTab .tabLockBtn:not(.isLocked) { opacity: 0.5; }
+  .message .messageFoldToggle { opacity: 0.6; }
+  .message .messageLockToggle:not(.isLocked) { opacity: 0.55; }
+  .message > .messageMoreToggle { opacity: 0.75; }
+  .mdBlockWrap .mdCopyBtn:not(.isCopied),
+  .mdBlockWrap .mdImagineBtn,
+  .mdBlockWrap .mdNoteBtn { opacity: 0.75; }
+  .message .messageActions { opacity: 1; }
+  .imageWrapper .mediaRateBtn,
+  .imageWrapper .mediaGalleryBtn,
+  .imageWrapper .mediaFileBtn,
+  .videoWrapper .mediaRateBtn,
+  .videoWrapper .mediaGalleryBtn,
+  .videoWrapper .mediaFileBtn,
+  .imageWrapper .mediaOwnBtn,
+  .videoWrapper .mediaOwnBtn,
+  .videoWrapper .mediaCutBtn { opacity: 1; }
+  .previewThumb .previewThumbRemove { opacity: 1; }
+  #archivePreviewTitle .archiveRetitleBtn { opacity: 1; }
+  .imageWrapper .imageDeleteBtn,
+  .imageWrapper .imageDownloadBtn,
+  .imageWrapper .messageReplaceBtn,
+  .imageWrapper .messageMaskBtn { opacity: 1; }
+  .videoWrapper .videoDownloadBtn,
+  .videoWrapper .videoDeleteBtn,
+  .videoWrapper .videoFullscreenBtn,
+  .videoWrapper .videoPipBtn,
+  .videoWrapper .videoVolume { opacity: 1; }
+  .galleryDetailMedia .videoFullscreenBtn { opacity: 1; }
+  .meshWrapper .meshHudBar,
+  .meshWrapper .meshDownloadBtn,
+  .meshWrapper .meshDeleteBtn { opacity: 1; }
+  .userNameDropdown .userNameHistoryItem .deleteHistoryBtn { opacity: 1; }
+  .libraryUrlHistoryItem .libraryUrlHistoryDel { opacity: 1; }
+  .galleryStripCell .galleryStripAdd { display: flex; }
+  .galleryTile .galleryTileCheck { opacity: 1; }
+  .veditPreviewWrap .veditFsBtn { opacity: 1; }
+}
+
+/* Drag surfaces driven by pointer events: without this a finger or Apple Pencil drag
+   starts a page scroll and the browser cancels the pointer stream mid-stroke. (The mask,
+   track and mesh canvases, composer resizer and clip handles already set it.) */
+#boxCanvas,
+.panelResizer,
+.veditSplit { touch-action: none; }
+
+/* ===== Sticky notes (sticky-dock.js) ======================================
+   The dock is grid column 4 of .shell — it squeezes the chat, never covers it
+   (same as the highlights panel, and the two are never open together). */
+#stickyDock { display: none; }
+/* Capped at 45vw so a dragged-wide dock never squeezes the chat to nothing on a smaller window. */
+.shell.stickyOpen { grid-template-columns: var(--panel-w, 320px) 10px minmax(0, 1fr) min(var(--sticky-w, 380px), 45vw); }
+.shell.stickyOpen.panelCollapsed { grid-template-columns: 0 10px minmax(0, 1fr) min(var(--sticky-w, 380px), 45vw); }
+.shell.stickyOpen #stickyDock {
+  display: flex;
+  flex-direction: column;
+  grid-column: 4;
+  grid-row: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.stickyDock {
+  position: relative;
+  background: var(--panel);
+  border: 1px solid var(--surface-hover);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+/* Every button in the dock opts out of the global accent-filled 42px button. */
+.stickyBtn {
+  min-height: 0;
+  padding: 3px 8px;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 500;
+  font-size: 13px;
+  line-height: 1.3;
+  border: 1px solid transparent;
+}
+.stickyBtn:hover { background: var(--surface-hover); }
+.stickyBtn.isOn { background: var(--surface-hover); }
+.stickyBtn.stickyPrimary { background: var(--accent); color: #fff; }
+.stickyBtn.stickyPrimary:hover { background: var(--accent-strong); }
+.stickyResizer {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 6px;
+  cursor: col-resize; z-index: 2;
+}
+.stickyResizer:hover { background: var(--accent-subtle); }
+.stickyHead {
+  display: flex; align-items: center; gap: 6px;
+  padding: 10px 10px 8px 14px;
+  border-bottom: 1px solid var(--surface-hover);
+}
+.stickyTitle { font-weight: 600; margin-right: auto; }
+.stickyIconBtn { font-size: 18px; line-height: 1; padding: 2px 8px; color: var(--muted); }
+.stickyIconBtn:hover { color: var(--ink); }
+.stickyChips {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  padding: 8px 12px; border-bottom: 1px solid var(--surface-hover);
+}
+.stickyChips[hidden] { display: none; }
+.stickyChip {
+  position: relative;
+  border: 1px solid var(--surface-hover);
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-size: 12px;
+  max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.stickyChip.isActive { background: var(--accent); color: #fff; border-color: var(--accent); }
+.stickyChip.isActive:hover { background: var(--accent-strong); }
+.stickyChip.isGone { text-decoration: line-through; opacity: 0.6; }
+.stickyDot { color: var(--accent); margin-left: 4px; font-size: 10px; }
+.stickyRename {
+  width: auto; min-width: 120px; max-width: 100%;
+  padding: 2px 10px; border-radius: 999px; font-size: 12px;
+}
+.stickyBar {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 10px 6px 14px;
+  border-bottom: 1px solid var(--surface-hover);
+}
+.stickyBar[hidden] { display: none; }
+.stickyMeta { color: var(--muted); font-size: 12px; margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stickyTools { display: inline-flex; gap: 2px; flex: none; }
+.stickyBanner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 8px 12px; font-size: 13px;
+  background: color-mix(in srgb, var(--warn, #d98324) 12%, var(--panel));
+  border-bottom: 1px solid var(--surface-hover);
+}
+.stickyBanner[hidden] { display: none; }
+.stickyBanner > span { flex: 1 1 100%; }
+.stickyBody { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 14px 16px; display: flex; flex-direction: column; }
+/* A notch below the chat's 16px: the dock is a side panel, read at a glance. Headings
+   follow in em (the chat's are px) so they keep their proportions; code is 0.92em already. */
+.stickyView { flex: 1; min-height: 60px; cursor: text; font-size: 14px; }
+.stickyView.markdownBody h3 { font-size: 1.25em; }
+.stickyView.markdownBody h4 { font-size: 1.125em; }
+.stickyView.markdownBody h5 { font-size: 1em; }
+.stickyEmpty { color: var(--muted); font-size: 13px; line-height: 1.5; }
+.stickyEmptyActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.stickyEditor {
+  flex: 1;
+  min-height: 240px;
+  height: 100%;
+  resize: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+@keyframes stickyFlash { 0% { background: var(--accent-focus); } 100% { background: transparent; } }
+.stickyFlash { animation: stickyFlash 1.6s ease; border-radius: 6px; }
+
+/* ＋ menu: new note + attach an existing one. */
+.stickyAddMenu {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px; border-bottom: 1px solid var(--surface-hover);
+  background: var(--paper);
+}
+.stickyAddMenu[hidden] { display: none; }
+.stickyMenuNew { align-self: flex-start; }
+.stickySearch { padding: 6px 10px; font-size: 13px; }
+.stickyPickList { display: flex; flex-direction: column; gap: 2px; max-height: 260px; overflow-y: auto; }
+.stickyPickRow { display: flex; align-items: baseline; gap: 8px; text-align: left; width: 100%; }
+.stickyPickTitle { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stickyPickMeta { color: var(--muted); font-size: 11px; flex: none; }
+
+/* Popover menus (⋯, 🗒️ on a bubble). */
+.stickyMenu {
+  position: fixed; z-index: 300;
+  display: flex; flex-direction: column; padding: 4px; min-width: 180px; max-width: 320px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.stickyMenuItem { text-align: left; padding: 6px 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stickyMenuItem.isDanger { color: var(--danger, #d33); }
+
+/* The composer toggle and its count. */
+.stickyToggle { position: relative; }
+.stickyToggleBadge {
+  position: absolute; top: -5px; right: -6px; min-width: 14px; height: 14px;
+  padding: 0 3px; border-radius: 7px; background: var(--accent); color: #fff;
+  font-size: 9px; line-height: 14px; text-align: center; box-sizing: border-box;
+}
+.stickyToggleBadge[hidden] { display: none; }
+
+/* Receipts in a reply bubble. */
+.stickyReceipts { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 6px; }
+.message.stickyOnly .stickyReceipts { margin-bottom: 0; }
+.stickyReceipt {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+  font-size: 12.5px; color: var(--muted);
+  padding: 4px 8px; border-radius: 8px; background: var(--accent-subtle);
+  border: 1px solid var(--line);
+}
+.stickyReceipt.isWarn { background: color-mix(in srgb, var(--warn, #d98324) 9%, transparent); }
+.stickyRcptName { font-weight: 600; padding: 1px 4px; }
+.stickyRcptStats { font-variant-numeric: tabular-nums; }
+.stickyRcptBtn { font-size: 12px; padding: 1px 7px; border-color: var(--line); }
+.message.stickyJump { box-shadow: 0 0 0 3px var(--accent); transition: box-shadow 0.3s; }
+.stickySaveMessage { width: auto; padding: 0 7px; font-size: 12px; }
+
+/* Dialogs: diff, AI proposal, history. */
+.stickyModal { width: min(760px, 94vw); max-height: 84vh; }
+.stickyModalClose { margin-left: auto; }
+.stickyModalBody { flex: 1; min-height: 0; overflow: auto; padding: 10px 14px 14px; }
+.stickyDiff {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px; line-height: 1.45;
+  border: 1px solid var(--line); border-radius: 8px; overflow: auto;
+}
+.stickyDiffLine { display: flex; white-space: pre-wrap; word-break: break-word; }
+.stickyDiffLine.isAdd { background: rgba(46, 160, 67, 0.16); }
+.stickyDiffLine.isDel { background: rgba(248, 81, 73, 0.16); }
+.stickyDiffSign { flex: none; width: 18px; text-align: center; color: var(--muted); user-select: none; }
+.stickyDiffText { flex: 1; min-width: 0; padding-right: 8px; }
+.stickyDiffFold { color: var(--muted); padding: 2px 18px; background: var(--surface); font-size: 11px; }
+.stickyProposal { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; margin: 0; }
+.stickyHistModal { width: min(980px, 96vw); height: 80vh; }
+.stickyHistCols { display: flex; gap: 12px; height: 100%; min-height: 0; }
+.stickyHistList { flex: 0 0 240px; display: flex; flex-direction: column; gap: 3px; overflow-y: auto; }
+.stickyHistRow { display: block; width: 100%; text-align: left; padding: 6px 8px; border: 1px solid var(--line); }
+.stickyHistRow.isSelected { border-color: var(--accent); background: var(--accent-subtle); }
+.stickyHistTop { display: flex; gap: 6px; align-items: baseline; font-size: 12.5px; }
+.stickyHistWhen { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.stickyHistTag { font-size: 10px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: #fff; }
+.stickyHistSub { color: var(--muted); font-size: 11.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stickyHistPane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+.stickyHistPaneHead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.stickyHistPaneTitle { font-weight: 600; margin-right: auto; }
+
+@media (max-width: 760px) {
+  .shell.stickyOpen,
+  .shell.stickyOpen.panelCollapsed { grid-template-columns: 1fr; }
+  .shell.stickyOpen #stickyDock {
+    position: fixed; top: 0; right: 0; bottom: 0;
+    width: min(92vw, 440px); z-index: 70; border-radius: 12px 0 0 12px;
+  }
+  .stickyResizer { display: none; }
+  .stickyHistCols { flex-direction: column; }
+  .stickyHistList { flex: 0 0 auto; max-height: 30vh; }
+}
+
+/* 🗒️ on a chat code block (markdown.js): save the block to a sticky note. Same chip as
+   ▶/📋; one slot further left when ▶ is there too. */
+.mdNoteBtn {
+  position: absolute; top: 6px; right: 38px;
+  min-width: 0; min-height: 0; width: 26px; height: 26px; padding: 0;
+  display: grid; place-items: center;
+  border: none; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35); color: #fff;
+  font-size: 12px; line-height: 1; cursor: pointer;
+  opacity: 0; transition: opacity 0.15s ease, background 0.15s ease; z-index: 2;
+}
+.mdImagineBtn ~ .mdNoteBtn { right: 70px; }
+.mdBlockWrap:hover .mdNoteBtn { opacity: 0.75; }
+.mdNoteBtn:hover { opacity: 1; background: rgba(0, 0, 0, 0.6); }
+
+/* A note attached "for me only": not sent to the AI. */
+.stickyChip.isMuted { opacity: 0.65; border-style: dashed; }
+.stickyChip.isActive.isMuted { opacity: 0.8; }
+.stickyMutedTag { font-size: 10px; margin-left: 4px; }
+.stickySharedTag { font-size: 10px; margin-left: 4px; }
+.stickyPickTools { display: flex; gap: 6px; align-items: center; }
+.stickyPickTools .stickySearch { flex: 1; }
+.stickyPickRow.isDeleted .stickyPickTitle { text-decoration: line-through; opacity: 0.7; }
+
+/* A reply is writing this note right now (sticky-dock.js live view). */
+.stickyLivePill {
+  align-self: flex-start;
+  position: sticky; top: 0; z-index: 1;
+  margin-bottom: 6px; padding: 2px 10px; border-radius: 999px;
+  font-size: 12px; color: #fff; background: var(--accent);
+  animation: stickyLivePulse 1.4s ease-in-out infinite;
+}
+@keyframes stickyLivePulse { 50% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) { .stickyLivePill { animation: none; } }
+.stickyView.isLive { cursor: default; }
+/* "▶ from «note» v13" on the receipt bubble of a render started from a note. */
+.stickyFromTag { display: inline-block; font-size: 11px; color: var(--muted); padding: 0 4px; }
+
+
+/* ===== Encryption (js/vault.js) ===== */
+/* 🔐 is one of the composer's small toggles, right of 🗒️ (.composerFloatBtn). */
+.vaultDlgBtns > button:disabled { opacity: 0.45; cursor: default; }
+.vaultBtn.isUnlocked { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); }
+.vaultBtnIcon { font-size: inherit; line-height: 1; }
+.tabVaultMark { margin-right: 3px; font-size: 0.85em; }
+.chatTab.isSealed .tabTitle { color: var(--muted); font-style: italic; }
+
+/* The chat area of a locked encrypted tab. */
+.vaultSealed {
+  margin: 12vh auto 0; max-width: 420px; padding: 28px 24px;
+  display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center;
+  border: 1px dashed var(--line); border-radius: 14px; background: var(--panel);
+}
+.vaultSealedIcon { font-size: 40px; line-height: 1; }
+.vaultSealedHead { font-weight: 700; font-size: 16px; }
+.vaultSealedBody { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+.vaultSealedBtn { margin-top: 6px; min-width: 140px; }
+
+/* Dialogs: the zotero modal chrome, sized to its content. */
+.vaultDlg { width: min(460px, 94vw); height: auto; max-height: 90vh; }
+.vaultDlgBody { padding: 14px 18px 16px; overflow-y: auto; }
+.vaultDlgFoot:empty { display: none; }
+.vaultDlgForm { display: flex; flex-direction: column; gap: 10px; }
+.vaultDlgText { margin: 0; font-size: 13.5px; line-height: 1.55; }
+.vaultDlgWarn {
+  margin: 0; padding: 8px 10px; border-radius: 8px; font-size: 12.5px; line-height: 1.5;
+  background: color-mix(in srgb, var(--warn, #d98324) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn, #d98324) 40%, transparent);
+}
+.vaultDlgField > span { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+.vaultDlgHint { margin: -4px 0 0; font-size: 12px; color: var(--muted); }
+.vaultDlgErr { margin: 0; min-height: 1.2em; font-size: 12.5px; color: var(--danger, #c0392b); }
+.vaultDlgBtns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.vaultDlgBtns > button { min-width: 96px; }
+.vaultDlgLink {
+  align-self: flex-start; background: none; border: none; padding: 0; min-height: 0;
+  color: var(--accent); font-weight: 500; font-size: 12.5px; cursor: pointer; text-decoration: underline;
+}
+.vaultDlgMini { min-height: 0; padding: 4px 12px; font-size: 12.5px; }
+.vaultRecovery {
+  display: flex; align-items: center; gap: 10px; margin: 12px 0;
+  padding: 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line);
+}
+.vaultRecoveryCode {
+  flex: 1; font-size: 15px; letter-spacing: 0.04em; line-height: 1.6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; user-select: all;
+}
+.vaultDlgCheck { margin: 6px 0 12px; font-size: 13px; }
+
+/* 🔐 menu (the tag menu's floating chrome). */
+.vaultMenu { min-width: 220px; max-width: 280px; display: flex; flex-direction: column; gap: 2px; }
+.vaultMenuItem {
+  display: block; width: 100%; min-height: 0; padding: 7px 8px; border: none; border-radius: 6px;
+  background: none; color: var(--ink); font-weight: 500; font-size: 13px; text-align: left; cursor: pointer;
+}
+.vaultMenuItem:hover { background: var(--surface-hover); }
+.vaultMenuSep { height: 1px; background: var(--line); margin: 4px 0; }
+.vaultMenuIdle {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 8px; font-weight: 500; font-size: 13px;
+}
+.vaultMenuIdle select { width: auto; padding: 3px 6px; font-size: 12.5px; }
+/* An encrypted chat's item in the gallery grid (only listed while unlocked). */
+.gallerySealedBadge {
+  position: absolute; top: 4px; left: 4px; z-index: 1;
+  font-size: 12px; line-height: 1; padding: 3px 4px; border-radius: 6px;
+  background: rgba(0, 0, 0, 0.55); pointer-events: none;
+}
+.vaultMenuWarn {
+  margin: 0 0 6px; padding: 6px 8px; border-radius: 6px; font-size: 12px; line-height: 1.45;
+  background: color-mix(in srgb, var(--warn, #d98324) 12%, transparent);
+}
+
+/* Gallery drop zone split in two once encryption is set up (gallery.js wireDropZone):
+   the left pill files plainly, the right one (🔐) encrypted. The pill under the pointer
+   is lit; the other is dimmed. ::after is the existing pill, moved to the left quarter. */
+#galleryOverlay.isDropTarget.hasSealZone::after,
+.galleryStrip.isDropTarget.hasSealZone::after,
+#galleryOverlay.isDropTarget.hasSealZone::before,
+.galleryStrip.isDropTarget.hasSealZone::before {
+  position: absolute;
+  bottom: 12px;
+  margin: 0;
+  width: max-content;
+  max-width: 44%;
+  padding: 6px 14px;
+  border-radius: 14px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+  z-index: 3;
+  transform: translateX(-50%);
+  transition: opacity 0.12s, outline-color 0.12s;
+}
+#galleryOverlay.isDropTarget.hasSealZone::after,
+.galleryStrip.isDropTarget.hasSealZone::after { left: 25%; right: auto; }
+#galleryOverlay.isDropTarget.hasSealZone::before,
+.galleryStrip.isDropTarget.hasSealZone::before {
+  content: attr(data-drophint-sealed);
+  left: 75%;
+  background: color-mix(in srgb, var(--accent, #6aa9ff) 55%, #2b2340);
+}
+.isDropTarget.hasSealZone.isDropSealed::after,
+.isDropTarget.hasSealZone:not(.isDropSealed)::before { opacity: 0.45; }
+.isDropTarget.hasSealZone:not(.isDropSealed)::after,
+.isDropTarget.hasSealZone.isDropSealed::before { outline: 2px solid #fff; outline-offset: 1px; }
+
+/* Encrypted media in a plain chat while the vault is locked (vault.js hideSealedMedia). */
+img.hkSealedMedia,
+video.hkSealedMedia {
+  min-width: 120px; min-height: 60px;
+  background: color-mix(in srgb, var(--accent, #6aa9ff) 10%, var(--surface));
+  border: 1px dashed var(--line); border-radius: 8px;
+  color: var(--muted); font-size: 12.5px;
 }

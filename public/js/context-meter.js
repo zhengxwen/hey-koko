@@ -116,10 +116,15 @@ export function renderContextMeter() {
   // Set by buildMessages: how many older messages the context budget dropped from
   // the last outgoing request (0 = the full history was sent).
   const omitted = tab?.ctxOmittedMsgs || 0;
-  const trimNote = omitted ? " " + t("ctx_meterTrimmed", { n: omitted }) : "";
-  const trimTip = omitted
+  // Sticky notes ride on every turn (set by buildMessages via stickyContextBlock), so
+  // their weight is shown on its own: it does not shrink as the chat scrolls away.
+  const stickyN = tab?.ctxStickyCount || 0;
+  const stickyTok = tab?.ctxStickyTokens || 0;
+  const trimNote = (omitted ? " " + t("ctx_meterTrimmed", { n: omitted }) : "")
+    + (stickyN ? " " + t("ctx_meterSticky", { n: stickyN, tok: fmt(stickyTok) }) : "");
+  const trimTip = (omitted
     ? "\n" + t("ctx_meterTrimmedTip", { n: omitted, sent: tab?.ctxSentMsgs || 0 })
-    : "";
+    : "") + (stickyN ? "\n" + t("ctx_meterStickyTip", { n: stickyN, tok: stickyTok }) : "");
 
   // Always show the current context window next to the usage.
   if (dom.numCtxDisplay) dom.numCtxDisplay.textContent = fmt(total);

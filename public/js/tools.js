@@ -4,7 +4,7 @@
 // Tool definitions + executors for the agentic (tool-calling) chat loop.
 // The model decides when to call these; we run them locally and feed back results.
 import { dom, state } from './state.js';
-import { getPrompt, getPromptLanguage } from './i18n.js';
+import { getPrompt, getPromptLanguage, timeZoneLabel } from './i18n.js';
 import { parseRemind, addReminder, describeReminder } from './proactive.js';
 import { addMemory } from './memory.js';
 
@@ -13,7 +13,7 @@ export const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "get_datetime",
-      description: "Get the current local date, time and weekday. Use whenever the user asks about 'now', today, the current date or time.",
+      description: "Get the current local date, time, weekday and time zone. Use whenever the user asks about 'now', today, the current date or time.",
       parameters: { type: "object", properties: {} },
     },
   },
@@ -33,7 +33,7 @@ export const TOOL_SCHEMAS = [
     type: "function",
     function: {
       name: "web_search",
-      description: "Search the web (DuckDuckGo) for current or time-sensitive information: news, weather, prices, latest versions, recent events.",
+      description: "Search the web for current or time-sensitive information: news, weather, prices, latest versions, recent events.",
       parameters: {
         type: "object",
         properties: { query: { type: "string", description: "the search query" } },
@@ -132,9 +132,10 @@ function embedModel() {
 }
 
 function getDatetime() {
-  return new Date().toLocaleString(undefined, {
+  const d = new Date();
+  return d.toLocaleString(undefined, {
     weekday: "long", year: "numeric", month: "long", day: "numeric", hour: "2-digit", minute: "2-digit",
-  });
+  }) + ` (${timeZoneLabel(d)})`;
 }
 
 function calculate(expr) {
@@ -146,17 +147,32 @@ function calculate(expr) {
   } catch { return "Error: invalid expression."; }
 }
 
+// Which service /api/search may use (LLM ⚙ → Web search service): "ddg" = DuckDuckGo
+// only (the default — privacy), "auto" = Exa first, DuckDuckGo fallback. Shared by
+// every /api/search caller (this tool, /search, @web).
+export function searchEngineChoice() {
+  return dom.searchEngineSelect?.value === "auto" ? "auto" : "ddg";
+}
+
 async function webSearch(query) {
   try {
+    const engine = searchEngineChoice();
     const res = await fetch("/api/search", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, engine }),
     });
-    const data = await res.json();
-    if (data.error === "captcha") return "Web search is rate-limited right now; try again later.";
+    const data = await res.json().catch(() => ({}));
+    // Say plainly that the SEARCH failed — "No results" would read as "nothing exists".
+    if (data.error === "captcha") {
+      const fix = engine === "ddg" ? " They can switch \"Web search service\" to Auto in the LLM ⚙ settings for a more reliable search." : "";
+      return `Web search is unavailable right now (the search engines are rate-limiting this machine). Tell the user, and if you answer from memory, say it may be out of date.${fix}`;
+    }
+    if (data.error || !res.ok) return `Web search failed: ${data.detail || data.error || res.status}`;
     const results = data.results || [];
     if (!results.length) return "No results found.";
-    return results.slice(0, 5).map((r, i) => `${i + 1}. ${r.title}\n${r.snippet}\n(${r.url})`).join("\n\n");
+    // Exa results carry longer highlights + a publish date; the loop caps a tool result at 4000 chars.
+    return results.slice(0, 5).map((r, i) =>
+      `${i + 1}. ${r.title}${r.published ? ` (published ${r.published})` : ""}\n${(r.highlights || r.snippet || "").slice(0, 650)}\n(${r.url})`).join("\n\n");
   } catch (e) { return "Search failed: " + e.message; }
 }
 
@@ -285,7 +301,10 @@ export async function executeTool(name, args) {
     case "list_chrome_tabs": return await listChromeTabs();
     case "read_chrome_page": return await readChromePage(args.tab || "");
     case "set_reminder": return setReminder(args.when, args.text);
-    case "remember_fact": return rememberFact(args.fact);
+    case "remember_fact":
+      // Not offered in an encrypted chat (activeToolSchemas); refuse a call made anyway.
+      if (state.tabs.find((tb) => tb.id === state.activeTabId)?.vault) return "remember_fact is not available in an encrypted chat.";
+      return rememberFact(args.fact);
     default: return `Unknown tool: ${name}`;
   }
 }
@@ -327,8 +346,11 @@ export function setToolEnabled(name, on) {
 
 // The tool set actually offered to the model: TOOL_SCHEMAS minus the disabled ones.
 export function activeToolSchemas() {
-  return TOOL_SCHEMAS.filter((t) => isToolEnabled(t.function.name));
+  // An encrypted chat never copies itself into the (unencrypted) long-term memory list.
+  const vault = !!state.tabs.find((tb) => tb.id === state.activeTabId)?.vault;
+  return TOOL_SCHEMAS.filter((t) => isToolEnabled(t.function.name) && !(vault && VAULT_BLOCKED_TOOLS.has(t.function.name)));
 }
+const VAULT_BLOCKED_TOOLS = new Set(["remember_fact"]);
 
 // Whether a reply should go through the agent loop: the master toggle is on AND at
 // least one tool survives the per-tool opt-outs (an empty tools array is pointless).

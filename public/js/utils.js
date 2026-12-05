@@ -3,6 +3,7 @@
 
 // Pure utility functions
 import { t } from './i18n.js';
+import { state } from './state.js';
 
 // Short unique id for messages / background jobs. crypto.randomUUID where
 // available, else a timestamp+random fallback (older WebKit in the wrapper).
@@ -93,6 +94,11 @@ export async function fileIntoGallery(b64, mime, name, dims) {
     // size anywhere — the ledger only ever learned width/height from a render.
     const headers = { "Content-Type": mime || "application/octet-stream",
                       "X-Gallery-Name": encodeURIComponent(name || "") };
+    // Attached in an encrypted chat (the composer belongs to the active tab): filed sealed.
+    if (state.tabs?.find((tb) => tb.id === state.activeTabId)?.vault) headers["X-Gallery-Sealed"] = "1";
+    // …and in which chat: one of that chat's OWN files (📎) dragged back in as a reference
+    // is that same file, not a new one for the gallery (server: ownedTwin).
+    if (state.activeTabId) headers["X-Gallery-Tab"] = encodeURIComponent(state.activeTabId);
     if (dims && dims.width && dims.height) {
       headers["X-Gallery-Width"] = String(dims.width);
       headers["X-Gallery-Height"] = String(dims.height);

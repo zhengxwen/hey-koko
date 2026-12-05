@@ -62,6 +62,10 @@ export function saveCurrentSettings() {
         qwen21CacheDtype: dom.comfyParamQwen21CacheDtype?.value || "",
         // Defaults ON, so an absent key must read back as true (see the restore side).
         flux3Upsample: dom.comfyParamFlux3Upsample ? dom.comfyParamFlux3Upsample.checked : true,
+        h3ImagePe: dom.comfyParamH3ImagePe ? dom.comfyParamH3ImagePe.checked : true,
+        sensenovaTurbo: dom.comfyParamSensenovaTurbo ? dom.comfyParamSensenovaTurbo.checked : true,
+        sensenovaSelfCorrect: dom.comfyParamSensenovaSelfCorrect ? dom.comfyParamSensenovaSelfCorrect.checked : false,
+        sensenovaPe: dom.comfyParamSensenovaPe ? dom.comfyParamSensenovaPe.checked : true,
         camStrength: dom.comfyParamCamStrength?.value || "",
         // The dial lives in state, not in an input, so persist it from there.
         camAzimuth: state.camAzimuth || "front",
@@ -74,6 +78,9 @@ export function saveCurrentSettings() {
         upscaleDenoise: dom.comfyParamUpscaleDenoise?.value || "",
         upscaleModel: dom.comfyParamUpscaleModel?.value || "",
         torchCompile: dom.comfyParamTorchCompile?.checked || false,
+        longcatIdentityHold: dom.comfyParamLongcatRefAll ? dom.comfyParamLongcatRefAll.checked : true,
+        ttsSpeed: dom.comfyParamTtsSpeed?.value || "",
+        longcatAudioScale: dom.comfyParamLongcatAudioScale?.value || "",
         lyrics: dom.comfyParamLyrics?.value || "",
         musicSeconds: dom.comfyParamMusicSeconds?.value || "",
         musicCfg: dom.comfyParamMusicCfg?.value || "",
@@ -106,6 +113,7 @@ export function saveCurrentSettings() {
         h3Lora: dom.comfyParamH3Lora?.value || "",
         h3LoraStrength: dom.comfyParamH3LoraStrength?.value || "",
         h3Upscale: dom.comfyParamH3Upscale?.value || "",
+        h3Control: dom.comfyParamH3Control?.value || "",
         solAttn: dom.comfyParamSolAttn?.value || "",
         solTau: dom.comfyParamSolTau?.value || "",
         // Defaults ON (bit-exact + faster + lower peak), so store the raw state —
@@ -160,11 +168,13 @@ export function saveCurrentSettings() {
       sendTime: dom.sendTimeToggle?.checked ?? true,
       tools: dom.toolsToggle?.checked || false,
       recordStats: dom.recordStatsToggle?.checked ?? true,
+      showTranslateBtns: dom.showTranslateBtnsToggle?.checked || false,
       disabledTools: state.disabledTools || [],
       numCtx: dom.numCtxSelect?.value || "32768",
       llmMaxImages: dom.llmMaxImages?.value || "",
       llmMaxMessages: dom.llmMaxMessages?.value || "",
       llmTimeout: dom.llmTimeout?.value || "",
+      searchEngine: dom.searchEngineSelect?.value === "auto" ? "auto" : "ddg",
       pdfEngine: dom.pdfEngineSelect?.value || "mineru",
       embedModel: dom.embedModelSelect?.value || "qwen3-embedding:8b",
       libraryDistill: dom.libraryDistillToggle?.checked ?? true,
@@ -268,6 +278,11 @@ function saveChatMessage(message) {
   if (message.thinking) stored.thinking = message.thinking;
   if (message.autoProcess) stored.autoProcess = message.autoProcess;   // /ask -a search-process trace
   if (message.toolSteps && message.toolSteps.length) stored.toolSteps = message.toolSteps;
+  // Sticky notes: what this reply's tags did (receipts), and the "said it edited but
+  // didn't" flag. The notes' text itself lives on disk (server/stickies.js).
+  if (message.stickyOps?.length) stored.stickyOps = message.stickyOps;
+  if (message.stickyClaim) stored.stickyClaim = true;
+  if (message.fromSticky) stored.fromSticky = message.fromSticky;   // ▶ ran from this note/version
   // A background-job placeholder must survive a reload as a placeholder (not a blank
   // bubble): persist its id (the job's reattach anchor) + the placeholder fields so
   // restoreBgJobsOnLoad can re-link the job and renderChat re-renders the placeholder.
@@ -284,15 +299,37 @@ function saveChatMessage(message) {
 
 let _saveTimer = null;
 
-function _serializeTabs() {
-  return state.tabs.map((tab) => ({
+// Runtime-only bookkeeping of an encrypted tab (js/vault.js) — never persisted anywhere.
+const VAULT_RUNTIME_KEYS = ["_vaultLoaded", "_vaultRev", "_vaultSaved"];
+
+/** One tab as it is stored: the whole conversation, runtime fields dropped. */
+export function serializeTab(tab) {
+  const out = {
     ...tab,
     messages: tab.messages.map(saveChatMessage),
     tags: tab.tags || [],
     personality: tab.personality || DEFAULT_PERSONALITY,
     persona: tab.persona || resolvePersonaText(tab.personality),
-  }));
+  };
+  for (const k of VAULT_RUNTIME_KEYS) delete out[k];
+  return out;
 }
+
+// An encrypted tab reaches IndexedDB only as a stub — its id, the flag, nothing it says.
+// The conversation itself is sealed on the server (js/vault.js → /api/vault/tabs).
+function vaultStub(tab) {
+  return { id: tab.id, vault: true, title: "", messages: [], tags: [], personality: DEFAULT_PERSONALITY, persona: "" };
+}
+
+function _serializeTabs() {
+  return state.tabs.map((tab) => (tab.vault ? vaultStub(tab) : serializeTab(tab)));
+}
+
+// js/vault.js registers here: every save of the tab list also schedules the encrypted
+// tabs' own (server-side) save. A hook rather than an import, to keep vault.js out of
+// this module's import graph.
+let _vaultSaveHook = null;
+export function setVaultSaveHook(fn) { _vaultSaveHook = fn; }
 
 export function saveTabs() {
   if (_saveTimer) clearTimeout(_saveTimer);
@@ -302,6 +339,7 @@ export function saveTabs() {
       console.error("[saveTabs] IndexedDB write failed:", err);
     });
   }, 300);
+  if (_vaultSaveHook) _vaultSaveHook();
 }
 
 // Persist immediately and RETURN the promise so the caller can await + catch a
@@ -310,11 +348,18 @@ export function saveTabs() {
 // any pending debounced write so the two don't race.
 export function saveTabsNow() {
   if (_saveTimer) { clearTimeout(_saveTimer); _saveTimer = null; }
+  if (_vaultSaveHook) _vaultSaveHook();
   return dbSaveTabs(_serializeTabs(), state.activeTabId);
 }
 
 export function saveChat() {
   saveTabs();
+}
+
+// The En / Ch buttons on every bubble are hidden by CSS unless body carries
+// .showTranslateBtns — toggling needs no re-render of the chat.
+export function applyTranslateBtnsVisibility() {
+  document.body.classList.toggle("showTranslateBtns", !!dom.showTranslateBtnsToggle?.checked);
 }
 
 export function loadSavedSettings() {
@@ -350,6 +395,10 @@ export function loadSavedSettings() {
     if (dom.comfyParamQwen21Cache) dom.comfyParamQwen21Cache.value = cp.qwen21Cache || "";
     if (dom.comfyParamQwen21CacheDtype) dom.comfyParamQwen21CacheDtype.value = cp.qwen21CacheDtype || "";
     if (dom.comfyParamFlux3Upsample) dom.comfyParamFlux3Upsample.checked = cp.flux3Upsample !== false;
+    if (dom.comfyParamH3ImagePe) dom.comfyParamH3ImagePe.checked = cp.h3ImagePe !== false;
+    if (dom.comfyParamSensenovaTurbo) dom.comfyParamSensenovaTurbo.checked = cp.sensenovaTurbo !== false;
+    if (dom.comfyParamSensenovaSelfCorrect) dom.comfyParamSensenovaSelfCorrect.checked = cp.sensenovaSelfCorrect === true;
+    if (dom.comfyParamSensenovaPe) dom.comfyParamSensenovaPe.checked = cp.sensenovaPe !== false;
     if (dom.comfyParamCamStrength) dom.comfyParamCamStrength.value = cp.camStrength || "";
     state.camAzimuth = cp.camAzimuth || "front";
     state.camElevation = cp.camElevation || "eye";
@@ -357,6 +406,11 @@ export function loadSavedSettings() {
     // Best-effort — applyComfyModels re-applies this once the option list has loaded.
     if (dom.comfyParamUpscaleModel && cp.upscaleModel) dom.comfyParamUpscaleModel.value = cp.upscaleModel;
     if (dom.comfyParamTorchCompile) dom.comfyParamTorchCompile.checked = !!cp.torchCompile;
+    // Default ON. Stored under a new key: the opt-in build saved `longcatRefAll: false` on
+    // every settings save, which would otherwise pin it off.
+    if (dom.comfyParamLongcatRefAll) dom.comfyParamLongcatRefAll.checked = cp.longcatIdentityHold !== false;
+    if (dom.comfyParamTtsSpeed) dom.comfyParamTtsSpeed.value = cp.ttsSpeed || "";
+    if (dom.comfyParamLongcatAudioScale) dom.comfyParamLongcatAudioScale.value = cp.longcatAudioScale || "";
     if (dom.comfyParamLyrics) dom.comfyParamLyrics.value = cp.lyrics || "";
     if (dom.comfyParamMusicSeconds) dom.comfyParamMusicSeconds.value = cp.musicSeconds || "";
     if (dom.comfyParamMusicCfg) dom.comfyParamMusicCfg.value = cp.musicCfg || "";
@@ -389,6 +443,7 @@ export function loadSavedSettings() {
     if (dom.comfyParamEasyCache) dom.comfyParamEasyCache.checked = !!cp.easyCache;
     if (dom.comfyParamH3LoraStrength) dom.comfyParamH3LoraStrength.value = cp.h3LoraStrength || "";
     if (dom.comfyParamH3Upscale) dom.comfyParamH3Upscale.value = cp.h3Upscale || "";
+    if (dom.comfyParamH3Control) dom.comfyParamH3Control.value = cp.h3Control || "";
     if (dom.comfyParamSolAttn) dom.comfyParamSolAttn.value = cp.solAttn || "";
     if (dom.comfyParamSolTau) dom.comfyParamSolTau.value = cp.solTau || "";
     if (dom.comfyParamSolChunkFF) dom.comfyParamSolChunkFF.checked = cp.solChunkFF !== false;
@@ -475,6 +530,9 @@ export function loadSavedSettings() {
   // Defaults ON: the badge was there before the switch existed, and a fresh install
   // showing nothing would look like the feature is broken.
   if (dom.recordStatsToggle) dom.recordStatsToggle.checked = savedSettings.recordStats !== undefined ? !!savedSettings.recordStats : true;
+  // The bubble's En / Ch translate buttons default to hidden — absent means off.
+  if (dom.showTranslateBtnsToggle) dom.showTranslateBtnsToggle.checked = !!savedSettings.showTranslateBtns;
+  applyTranslateBtnsVisibility();
   // Per-tool opt-outs (tools dialog). Profiles saved before the dialog only had the
   // library / co-browsing sub-toggles — carry an explicit off-choice over.
   // The co-browsing tools were once named list_browser_tabs / read_browser_page.
@@ -492,6 +550,8 @@ export function loadSavedSettings() {
   if (dom.llmMaxMessages) dom.llmMaxMessages.value = savedSettings.llmMaxMessages ?? "";
   // Empty means the built-in 120s, not "no limit" like the two caps above.
   if (dom.llmTimeout) dom.llmTimeout.value = savedSettings.llmTimeout ?? "";
+  // Web search defaults to DuckDuckGo only — Exa is an explicit opt-in (privacy).
+  if (dom.searchEngineSelect) dom.searchEngineSelect.value = savedSettings.searchEngine === "auto" ? "auto" : "ddg";
   if (savedSettings.pdfEngine && dom.pdfEngineSelect) dom.pdfEngineSelect.value = savedSettings.pdfEngine;
   // Embedding model selection is applied by loadEmbedModels (after options load).
   // Library distill card defaults to ON; respect an explicit saved off-choice.
