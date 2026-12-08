@@ -6460,11 +6460,25 @@ function buildMiniMaxH3({ model, prompt, comp, v, seed, firstFrameName, lastFram
     wf["mcload"] = { class_type: "MiniMaxH3MotionContextLoadLatent", inputs: {
       latent_path: h3Chain.dir, clip_index: h3Chain.index - 1 } };
     // LAST in the conditioning chain: the pack keeps every MiniMaxH3AddGuide anchor that
-    // sits upstream of it and leaves the reference blocks untouched. 22 / 24 are its
-    // defaults — 24 audio frames is exactly 1 s. context_length is a STRING enum.
+    // sits upstream of it and leaves the reference blocks untouched. context_length is a
+    // STRING enum; 22 is the pack's own default, and 24 audio frames is exactly 1 s — the
+    // pack's audio default has since moved to 18, so ours is passed explicitly.
+    // The last three are sent even though two of them only restate a default: `hold`
+    // because the pack's own default is "masked", `geiru_drop` and `sound_release`
+    // because they are REQUIRED inputs, and a widget default fills itself in on the
+    // canvas, never in a prompt. Masked holds the previous clip in the latent under a
+    // zero noise mask, so it refuses a clip with no context latent (segment 1) and
+    // otherwise needs this node's `latent` output in the sampler's latent_image, where
+    // ours takes the empty latent straight off the H3 layout node — letting `hold`
+    // default therefore kills the whole chain, and kills it mid-run, since the node
+    // raises inside its own execute where no validation pass can see it coming.
+    // geiru_drop false keeps our joins where they are (on, the previous clip's last 17
+    // frames go as slightly degraded). A pack that declares none of the three is
+    // unaffected: ComfyUI binds from the node's schema, never from extra prompt keys.
     wf["mc"] = { class_type: "MiniMaxH3MotionContext", inputs: {
       conditioning: wf["guide"].inputs.conditioning, vae: ["vae", 0], latent: ["h3", 1],
-      context_length: String(H3_CHAIN_CONTEXT), audio_context_length: 24, context_latent: ["mcload", 0] } };
+      context_length: String(H3_CHAIN_CONTEXT), audio_context_length: 24, hold: "pinned",
+      geiru_drop: false, sound_release: 12, context_latent: ["mcload", 0] } };
     wf["guide"].inputs.conditioning = ["mc", 0];
     wf["mcsave"] = { class_type: "MiniMaxH3MotionContextSaveLatent", inputs: {
       latent: ["ks", 0], filename_prefix: `${h3Chain.dir}/clip`, clip_index: h3Chain.index } };
