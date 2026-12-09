@@ -269,7 +269,7 @@ export function stopSpeech() {
   if (segClickBody && segClickHandler) segClickBody.removeEventListener("click", segClickHandler);
   segClickBody = segClickHandler = null;
   if (removeLongPress) { removeLongPress(); removeLongPress = null; }
-  const bodyEl = document.querySelector(".markdownBody[data-original-html]");
+  const bodyEl = document.querySelector(".markdownBody[data-original-html], .plainBody[data-original-html]");
   if (bodyEl) {
     bodyEl.innerHTML = bodyEl.dataset.originalHtml;
     delete bodyEl.dataset.originalHtml;
@@ -594,7 +594,8 @@ export async function speakMessage(content, button) {
   stopSpeech();
   lastToggleAt = 0;
   const messageEl = button.closest(".message");
-  let bodyEl = messageEl?.querySelector(":scope > .markdownBody");
+  // A reply's body is .markdownBody, your own bubble's is .plainBody.
+  let bodyEl = messageEl?.querySelector(":scope > .markdownBody, :scope > .plainBody");
 
   // Segment the rendered DOM into sentences and wrap each in a <span class="tts-seg">,
   // so highlighting is a class toggle on a stable anchor (no per-sentence re-render,

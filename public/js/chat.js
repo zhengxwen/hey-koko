@@ -5353,7 +5353,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
     });
   }
 
-  const canSpeak = role === "assistant" && content && content !== "thinking-placeholder";
+  const canSpeak = (role === "assistant" || role === "user") && content && content !== "thinking-placeholder";
   // (/search IS resendable — it re-runs the web search.)
   const canResend = Number.isInteger(index) && isResendable({ role, content });
   const canTranslate = Number.isInteger(index) && content && content !== "thinking-placeholder";
@@ -5364,7 +5364,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
     const rightActions = document.createElement("div");
     rightActions.className = "messageActions messageActionsRight";
 
-    if (canSpeak) {
+    const addSpeakButton = () => {
       const speakButton = document.createElement("button");
       speakButton.className = "messageAction speakMessage";
       speakButton.type = "button";
@@ -5373,7 +5373,9 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
       speakButton.textContent = t("btn_speak");
       speakButton.addEventListener("click", () => speakMessage(content, speakButton));
       leftActions.appendChild(speakButton);
-    }
+    };
+    // A reply leads with 朗读; your own bubble leads with 重发 and reads aloud after it.
+    if (canSpeak && role === "assistant") addSpeakButton();
 
     if (canResend) {
       const resendButton = document.createElement("button");
@@ -5385,6 +5387,7 @@ function renderMessage(role, content, displayImages, index, timestamp, generated
       resendButton.addEventListener("click", () => resendChatMessage(index));
       leftActions.appendChild(resendButton);
     }
+    if (canSpeak && role === "user") addSpeakButton();
 
     if (canTranslate) {
       const translateButton = document.createElement("button");

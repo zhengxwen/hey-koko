@@ -3046,11 +3046,13 @@ body:not(.showTranslateBtns) .messageAction.translateMessage {
 /* During a read-aloud session (data-original-html exists only then) sentences
    are click-to-seek targets: pointer cursor + faint hover tint signal
    clickability; the active sentence's reverse-video highlight is unaffected. */
-.markdownBody[data-original-html] .tts-seg {
+.markdownBody[data-original-html] .tts-seg,
+.plainBody[data-original-html] .tts-seg {
   cursor: pointer;
 }
 
-.markdownBody[data-original-html] .tts-seg:hover:not(.tts-active) {
+.markdownBody[data-original-html] .tts-seg:hover:not(.tts-active),
+.plainBody[data-original-html] .tts-seg:hover:not(.tts-active) {
   background-color: color-mix(in srgb, var(--ink) 12%, transparent);
   border-radius: 3px;
 }
