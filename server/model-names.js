@@ -256,6 +256,10 @@ const FILE_ID_RULES = [
   // SenseNova U1.6 — SenseTime's unified model. The version is part of the id: U1.5 is a
   // different set of weights (the same nodes run it), and its LoRAs do not fit U1.6.
   [/sense.?nova.?u1.?6/, "sensenova-u1.6"],
+  // Ideogram 4.6 Dev — the open build of Ideogram 4.6 ("dev", Ideogram's own word for it;
+  // the hosted 4.6 is a different service). The version is part of the id: Ideogram 4 (v4)
+  // is a different open model with its own recipe (20 steps with CFG).
+  [/ideogram.?4.?6/, "ideogram-4.6-dev"],
   [/hidream.?e1/, "hidream-e1.1"],
   [/z.?image.?turbo/, "zimage-turbo"],
   // Krea-2 ships two open checkpoints of the same 12B DiT: `raw` (the pretrained
@@ -444,6 +448,7 @@ const ID_LABELS = {
   "hidream-i1": "HiDream-I1",
   "hidream-o1": "HiDream-O1",
   "sensenova-u1.6": "SenseNova U1.6",
+  "ideogram-4.6-dev": "Ideogram 4.6 Dev",
   "hidream-e1.1": "HiDream-E1.1",
   "zimage-turbo": "Z-Image Turbo",
   "krea2-turbo": "Krea-2 Turbo",
@@ -513,6 +518,8 @@ const ID_MAX_SIZE = [
   // SenseNova U1.6: SenseTime's pixel budgets run 1m to 16m (1024² each, 4m the default —
   // sensenova_u1/utils/resolutions.py), and the canvas node stops at 4096 a side.
   [/^sensenova/, "4096x4096"],
+  // Ideogram 4.6 Dev (docs/inference.md): "up to 4K (at most 4096×4096 pixels in total)".
+  [/^ideogram-4\.6/, "4096x4096"],
 ];
 
 function maxSizeForId(id) {

@@ -153,6 +153,8 @@ export const dom = {
   comfyParamSensenovaTurbo: document.querySelector("#comfyParamSensenovaTurbo"),
   comfyParamSensenovaSelfCorrect: document.querySelector("#comfyParamSensenovaSelfCorrect"),
   comfyParamSensenovaPe: document.querySelector("#comfyParamSensenovaPe"),
+  comfyParamIdeogramMagic: document.querySelector("#comfyParamIdeogramMagic"),
+  comfyParamIdeogramSnapback: document.querySelector("#comfyParamIdeogramSnapback"),
   comfyParamNoAudio: document.querySelector("#comfyParamNoAudio"),
   comfyParamH3RefSize: document.querySelector("#comfyParamH3RefSize"),
   comfyParamH3Keyframes: document.querySelector("#comfyParamH3Keyframes"),

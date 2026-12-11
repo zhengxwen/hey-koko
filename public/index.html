@@ -1250,6 +1250,14 @@
             <input id="comfyParamSensenovaPe" type="checkbox" checked />
             <span id="comfyParamSensenovaPeLabel">Prompt expander (SenseNova)</span>
           </label>
+          <label class="checkboxLabel isMultiline comfyParamCheck" title="Ideogram 4.6 only, ON by default: before rendering, Ideogram&#x27;s magic prompt (a LoRA on the same Qwen3-VL-8B that encodes the prompt) rewrites your request into the structured JSON caption the model was trained on — objects, background, every word to draw, and the style. With pictures attached it looks at them and writes an edit instruction instead. It follows your seed, so the same seed gives the same caption. The caption it wrote is shown under the result. Turn it off to send your prompt exactly as typed; a prompt that is already an Ideogram JSON caption is always sent as typed.">
+            <input id="comfyParamIdeogramMagic" type="checkbox" checked />
+            <span id="comfyParamIdeogramMagicLabel">Magic prompt (Ideogram)</span>
+          </label>
+          <label class="checkboxLabel isMultiline comfyParamCheck" title="Ideogram 4.6 edits only, ON by default: the model redraws every pixel, so parts of the picture you did not ask to change can drift slightly — and the drift adds up when you keep editing the result. Snapback compares the edit with the original and pastes back every pixel the edit did not change. A very subtle whole-picture change (a light restyle) can be partly undone by it; turn it off to get the model&#x27;s raw output.">
+            <input id="comfyParamIdeogramSnapback" type="checkbox" checked />
+            <span id="comfyParamIdeogramSnapbackLabel">Snapback: keep unedited pixels (Ideogram)</span>
+          </label>
           <button id="comfyBoxBtn" type="button" class="secondary" title="FLUX 3 Klein only: drag boxes where things should go and say what each one is (over the first attached picture for an edit, or a blank canvas). Same as the --box flag.">🔲 <span id="comfyBoxLabel">Draw layout boxes</span></button>
           <!-- 3D camera picker (Qwen 2511 Multiple-Angles). The LoRA knows exactly 96
                poses, so this is a PICKER over a discrete grid rather than a free orbit:

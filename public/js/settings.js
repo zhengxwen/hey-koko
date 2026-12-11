@@ -66,6 +66,8 @@ export function saveCurrentSettings() {
         sensenovaTurbo: dom.comfyParamSensenovaTurbo ? dom.comfyParamSensenovaTurbo.checked : true,
         sensenovaSelfCorrect: dom.comfyParamSensenovaSelfCorrect ? dom.comfyParamSensenovaSelfCorrect.checked : false,
         sensenovaPe: dom.comfyParamSensenovaPe ? dom.comfyParamSensenovaPe.checked : true,
+        ideogramMagic: dom.comfyParamIdeogramMagic ? dom.comfyParamIdeogramMagic.checked : true,
+        ideogramSnapback: dom.comfyParamIdeogramSnapback ? dom.comfyParamIdeogramSnapback.checked : true,
         camStrength: dom.comfyParamCamStrength?.value || "",
         // The dial lives in state, not in an input, so persist it from there.
         camAzimuth: state.camAzimuth || "front",
@@ -399,6 +401,8 @@ export function loadSavedSettings() {
     if (dom.comfyParamSensenovaTurbo) dom.comfyParamSensenovaTurbo.checked = cp.sensenovaTurbo !== false;
     if (dom.comfyParamSensenovaSelfCorrect) dom.comfyParamSensenovaSelfCorrect.checked = cp.sensenovaSelfCorrect === true;
     if (dom.comfyParamSensenovaPe) dom.comfyParamSensenovaPe.checked = cp.sensenovaPe !== false;
+    if (dom.comfyParamIdeogramMagic) dom.comfyParamIdeogramMagic.checked = cp.ideogramMagic !== false;
+    if (dom.comfyParamIdeogramSnapback) dom.comfyParamIdeogramSnapback.checked = cp.ideogramSnapback !== false;
     if (dom.comfyParamCamStrength) dom.comfyParamCamStrength.value = cp.camStrength || "";
     state.camAzimuth = cp.camAzimuth || "front";
     state.camElevation = cp.camElevation || "eye";

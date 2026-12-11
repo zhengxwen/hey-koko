@@ -774,6 +774,44 @@ const SENSENOVA_MAX_REFS = 10;
 // model ends the loop itself as soon as its critique finds nothing to fix.
 const SENSENOVA_SC_PASSES = 5;
 
+// Ideogram 4.6 Dev (Ideogram, 2026-12-09; weights under Ideogram's own non-commercial
+// licence — commercial use only below US$1M annual revenue). A 9.3B single-stream DiT
+// with a Qwen3-VL-8B text encoder and the FLUX.2 VAE, run natively by ComfyUI from 0.48
+// (comfy_extras/nodes_ideogram4.py). One checkpoint does both jobs: nothing attached =
+// text to image, attached pictures = an edit (the first is the one edited and sets the
+// size). Recipe from Comfy-Org's two templates (image_ideogram_4_6_{text_to_image,
+// image_edit}) and Ideogram's own docs/inference.md: 12 steps with no guidance at all
+// (BasicGuider), euler, on Ideogram4Scheduler's logit-normal sigmas at mu 1.25 / std 2.25 /
+// alpha 0.25 — the node's DEFAULTS are Ideogram 4's (20 / 0 / 1.75 / 0.5), so every value
+// is sent. The "4.6" is part of the test: Ideogram 4 (v4) is a different open model.
+const IDEOGRAM_RE = /ideogram[-_. ]?4[-_. ]?6/i;
+// The "magic prompt": a LoRA on the same Qwen3-VL-8B that rewrites a prompt into the JSON
+// caption the DiT was trained on (Ideogram46MagicPrompt). Its filename also says
+// "ideogram_4.6", so every DiT list excludes it by this test.
+const IDEOGRAM_LORA_RE = /ideogram.*magic.?prompt|magic.?prompt.*ideogram/i;
+// The encoder builds Comfy-Org publishes for this model. Matched by FAMILY + SIZE, never
+// by a bare /qwen3vl/: the same box carries the 4B (FLUX 3 / Krea-2) and the 32B (H3),
+// which sort ahead of the 8B. boogu's qwen3vl_8b_fp8_scaled is the same base model but
+// someone else's packaging, so it is not offered here.
+const IDEOGRAM_CLIP_RE = /qwen3vl[-_]?8b[-_]?(bf16|int8[-_]convrot)/i;
+// Ideogram's sampler preset V4_6_TURBO_12 (docs/inference.md).
+const IDEOGRAM_STEPS = 12;
+const IDEOGRAM_MU = 1.25;
+const IDEOGRAM_STD = 2.25;
+const IDEOGRAM_ALPHA = 0.25;
+// docs/inference.md "Reference image constraints": every side 256-8192, at most
+// 4096x4096 pixels in all, aspect ratio at most 6:1 — the same for the output; output
+// sides on a 16-px grid, references on a 32-px one (8x VAE x 4x4 patches), and at most
+// 20480 reference tokens (32x32-px tiles) across all references of one prompt.
+const IDEOGRAM_MAX_PIXELS = 4096 * 4096;
+const IDEOGRAM_MIN_SIDE = 256;
+const IDEOGRAM_MAX_SIDE = 8192;
+const IDEOGRAM_MAX_ASPECT = 6;
+const IDEOGRAM_REF_TOKENS = 20480;
+// The magic prompt's Autogrow takes 50 and the token budget is the real limit; ten is
+// where every multi-reference model here stops.
+const IDEOGRAM_MAX_REFS = 10;
+
 // The Qwen2.5-VL-7B encoder that the original Qwen-Image family (base, edit, 2509/2511/
 // 2512, and every control route) was trained against. The fallback stays inside the 2.5
 // family on purpose: qwen3vl_8b — boogu's encoder, and the one Qwen-Image-2.1 ships —
@@ -1919,7 +1957,7 @@ function capsFor(name, group, type, entry) {
   if (name === BERNINI_IMG_EDIT || name === BERNINI_IMG_SUBJECT) return ["edit"];
   // HiDream-O1 and Qwen-Image-2.1 are both "one checkpoint, two jobs": listed with the
   // txt2img models, and editing whatever is attached instead of ignoring it.
-  if (group === "image") return (/hidream.?o1/i.test(name) || QWEN21_RE.test(name) || FLUX3_RE.test(name) || H3IMG_RE.test(name) || SENSENOVA_RE.test(name)) ? ["image", "edit"] : ["image"];
+  if (group === "image") return (/hidream.?o1/i.test(name) || QWEN21_RE.test(name) || FLUX3_RE.test(name) || H3IMG_RE.test(name) || SENSENOVA_RE.test(name) || IDEOGRAM_RE.test(name)) ? ["image", "edit"] : ["image"];
   if (group === "edit") return ["edit"];
   // video: a source-video model is v2v; bernini also accepts a plain image (i2v).
   if (name === LTX_UNION) return ["v2v", "audio"]; // depth-driven; LTX decodes a soundtrack
@@ -1967,6 +2005,7 @@ function imageRank(n) {
   if (FLUX3_RE.test(n)) return 1.5; // tested before the generic /flux/ (Flux.1) line, which matches it too
   if (H3IMG_RE.test(n)) return 1.6;
   if (SENSENOVA_RE.test(n)) return 1.7;
+  if (IDEOGRAM_RE.test(n)) return 1.8;
   if (/flux/i.test(n)) return 1;
   if (/pony/i.test(n)) return 2;
   if (/hidream.?i1/i.test(n)) return 3;
@@ -2212,6 +2251,14 @@ function isModelReady(name, group, type) {
     // own "LOVE" sample: critique → second picture with only the garbled lines rewritten).
     // Same seed, expander off: int8 and bf16 come out near-identical.
     /sense.?nova/,
+    // Ideogram 4.6 Dev — int8_convrot on the Spark (ComfyUI 0.48.2), 2026-12-11: text→image
+    // with the magic prompt (English poster and a Chinese one, every word spelled right,
+    // 72 s — the two caption passes cost ~58 s of it; 14 s with it off, and then the same
+    // prompt came back as a small poster floating on a fake transparency checker, which is
+    // why it defaults on), an edit that rewrote the title and the sky and nothing else
+    // (snapback left 87 % of the untouched area bit-identical, mean diff 0.56 against 10.1
+    // without it), and the bf16 pair (21 s cold, magic off).
+    /ideogram.?4.?6/,
   ];
   return READY.some((re) => re.test(b));
 }
@@ -2303,7 +2350,9 @@ async function proxyComfyModels(req, res) {
     // exclusion above only knows the "sulphur" spelling — "s3_raw_lora" carries neither
     // that nor any other video word, so it would reach the Flux slot and quietly match
     // nothing. Reuses the one sentinel instead of a second spelling in VIDEO_LORA_RE.
-    const panoLoras = allLoras.filter((n) => !VIDEO_LORA_RE.test(n) && !SULPHUR3_RE.test(n) && !KREA2_RE.test(n) && !SENSENOVA_LORA_RE.test(n));
+    // Ideogram's magic-prompt LoRA is not even an image LoRA — it adapts the Qwen3-VL text
+    // model that writes Ideogram's captions — so it has no keys at all on the Flux DiT.
+    const panoLoras = allLoras.filter((n) => !VIDEO_LORA_RE.test(n) && !SULPHUR3_RE.test(n) && !KREA2_RE.test(n) && !SENSENOVA_LORA_RE.test(n) && !IDEOGRAM_LORA_RE.test(n));
     // Krea-2's own style LoRA slot: the nine official style LoRAs. The style-REFERENCE
     // LoRA is excluded — it is mounted by the style-reference graph, which also wires the
     // reference images it exists to read; offered here it would load without them.
@@ -2628,6 +2677,18 @@ async function proxyComfyModels(req, res) {
     const sensenovaFiles = ckpts.filter((n) => SENSENOVA_RE.test(n));
     const sensenova = (sensenovaFiles.length && await comfyHasNodes(["SenseNovaConditioning", "SenseNovaInterleaveDecode"]))
       ? sensenovaFiles : [];
+    // Ideogram 4.6 Dev — text→image, and an edit when pictures are attached. Offered only
+    // when its encoder and VAE are on disk AND the box runs a ComfyUI that knows the
+    // architecture (0.48: the CLIPLoader type "ideogram4" and the scheduler / magic prompt /
+    // snapback nodes): on an older box the DiT loads as nothing. The magic-prompt LoRA is
+    // not part of the gate — ⚙ can turn it off, and a run that wants it and lacks it names
+    // the file.
+    const ideogramFiles = all.filter((n) => IDEOGRAM_RE.test(n) && !IDEOGRAM_LORA_RE.test(n) && !editTypeOf(n));
+    const ideogram = (ideogramFiles.length && clips.some((n) => IDEOGRAM_CLIP_RE.test(n))
+      && vaes.some((n) => /flux2.?vae/i.test(n))
+      && await comfyHasNodes(["Ideogram4Scheduler", "Ideogram46MagicPrompt", "Ideogram46Snapback"])
+      && (await comfyEnum("CLIPLoader", "type")).includes("ideogram4"))
+      ? ideogramFiles : [];
     // Krea-2 style reference: the same weights as the txt2img entry, so it is offered only
     // when BOTH the checkpoint and the ostris style-reference LoRA are installed — that
     // LoRA is what the route IS (without it this would be a plain generation that ignores
@@ -2728,7 +2789,7 @@ async function proxyComfyModels(req, res) {
     // REAL file — a saved choice must keep resolving, and generateComfyImage re-applies
     // the ⚙ preference to whatever name it receives — so the fix is to hide the token in
     // the frontend's OPTION TEXT, not to invent a fake value here.
-    const imageOut = dedupePrecision([...plainCkpts, ...hidreamImage, ...hidreamO1, ...zimage, ...boogu, ...qwenImage, ...qwen21, ...krea2, ...flux3, ...h3Image, ...sensenova], (n) => n, null);
+    const imageOut = dedupePrecision([...plainCkpts, ...hidreamImage, ...hidreamO1, ...zimage, ...boogu, ...qwenImage, ...qwen21, ...krea2, ...flux3, ...h3Image, ...sensenova, ...ideogram], (n) => n, null);
     // The image entries that stand for a COLLAPSED group, so the frontend can drop the
     // precision token from their option text. It can't work this out for itself — it
     // only ever sees the surviving representative, never the siblings it stands for.
@@ -3060,6 +3121,12 @@ function familyPreset(model) {
   // (8 steps, cfg 1) is pinned by the dispatch — it belongs to the LoRA, not to ⚙.
   if (SENSENOVA_RE.test(model)) {
     return { sampler: "euler", scheduler: "simple", cfg: 4, guidance: null, steps: 50, sd3Latent: false };
+  }
+  // Ideogram 4.6 Dev: Ideogram's V4_6_TURBO_12 preset — 12 steps, no guidance (the graph
+  // has no CFG node at all), euler. The schedule is Ideogram4Scheduler's own sigmas, so
+  // "scheduler" here only names something for the log; ⚙ steps still apply.
+  if (IDEOGRAM_RE.test(model)) {
+    return { sampler: "euler", scheduler: "simple", cfg: 1, guidance: null, steps: IDEOGRAM_STEPS, sd3Latent: false };
   }
   if (FLUX3_RE.test(model)) {
     return { sampler: "euler", scheduler: "simple", cfg: 1, guidance: null, steps: 16, sd3Latent: false };
@@ -3621,6 +3688,182 @@ function buildFlux3Klein({ model, prompt, negative, width, height, seed, cfg, co
   } };
   wf["10"] = { class_type: "VAEDecode", inputs: { samples: ["9", 0], vae: ["3", 0] } };
   wf["11"] = { class_type: "SaveImage", inputs: { filename_prefix: comfyTag(), images: ["10", 0] } };
+  return wf;
+}
+
+// ── Ideogram 4.6 Dev ─────────────────────────────────────────────────────────────
+// Companions: the Qwen3-VL-8B encoder at the DiT's tier (bf16 with bf16, int8 with int8 —
+// the pairs Comfy-Org publishes), the FLUX.2 VAE, and — unless ⚙ turns it off — the
+// magic-prompt LoRA. The LoRA's system prompts live in ComfyUI's own node, so unlike
+// FLUX 3's upsampler there is no text to fetch.
+async function ideogramCompanions(model, wantMagic) {
+  const [clips, vaes, loras] = await Promise.all([
+    comfyEnum("CLIPLoader", "clip_name"),
+    comfyEnum("VAELoader", "vae_name"),
+    wantMagic ? comfyEnum("LoraLoader", "lora_name").catch(() => []) : [],
+  ]);
+  const enc = clips.filter((n) => IDEOGRAM_CLIP_RE.test(n));
+  const order = precisionOf(model) === "bf16" ? ["bf16", "int8"] : ["int8", "bf16"];
+  const clip = order.map((t) => enc.find((n) => precisionOf(n) === t)).find(Boolean) || enc[0] || null;
+  const vae = vaes.find((n) => /flux2.?vae/i.test(n)) || null;
+  const lora = wantMagic ? (loras.find((n) => IDEOGRAM_LORA_RE.test(n)) || null) : null;
+  const missing = [];
+  if (!clip) missing.push("qwen3vl_8b_int8_convrot.safetensors (or _bf16) → text_encoders/");
+  if (!vae) missing.push("flux2-vae.safetensors → vae/");
+  if (wantMagic && !lora) missing.push("qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors → loras/ (or turn off \"Magic prompt\" in ⚙ to send your prompt as typed)");
+  if (missing.length) throw new Error("Missing files required by Ideogram 4.6:\n- " + missing.join("\n- "));
+  return { clip, vae, lora };
+}
+
+// A prompt that is already one of Ideogram's JSON captions (docs/prompting.md) goes to
+// the encoder as typed: the magic prompt exists to WRITE that JSON, and handed one it
+// would treat the JSON as a short idea and rewrite it.
+function ideogramJsonCaption(prompt) {
+  const s = String(prompt || "").trim();
+  if (!s.startsWith("{")) return false;
+  try { const v = JSON.parse(s); return !!v && typeof v === "object" && !Array.isArray(v); } catch { return false; }
+}
+
+// A canvas of `area` pixels at w:h, inside Ideogram's envelope (≤ 4096² pixels, every
+// side ≥ 256), floored to `grid`. Flooring keeps it inside the pixel cap.
+function ideogramCanvas(w, h, area, grid) {
+  const a = Math.min(area, IDEOGRAM_MAX_PIXELS);
+  let cw = Math.sqrt(a * w / h), ch = Math.sqrt(a * h / w);
+  const short = Math.min(cw, ch);
+  if (short < IDEOGRAM_MIN_SIDE) { cw *= IDEOGRAM_MIN_SIDE / short; ch *= IDEOGRAM_MIN_SIDE / short; }
+  const snap = (v) => Math.max(IDEOGRAM_MIN_SIDE, Math.floor(v / grid) * grid);
+  return { width: Math.min(IDEOGRAM_MAX_SIDE, snap(cw)), height: Math.min(IDEOGRAM_MAX_SIDE, snap(ch)) };
+}
+
+// The text→image output size: the asked one on the 16-px grid, pulled inside the envelope.
+function ideogramOutSize(width, height) {
+  const w = Number(width) || 1024, h = Number(height) || 1024;
+  const fits = w * h <= IDEOGRAM_MAX_PIXELS && Math.min(w, h) >= IDEOGRAM_MIN_SIDE && Math.max(w, h) <= IDEOGRAM_MAX_SIDE;
+  return fits
+    ? { width: Math.max(IDEOGRAM_MIN_SIDE, Math.floor(w / 16) * 16), height: Math.max(IDEOGRAM_MIN_SIDE, Math.floor(h / 16) * 16) }
+    : ideogramCanvas(w, h, w * h, 16);
+}
+
+// What each reference is scaled to before the graph reads it — `null` = loaded untouched,
+// which is what the official edit template does (its resize node is bypassed): ComfyUI
+// floors the picture to the 32-px grid itself, and snapback brings the result back to the
+// reference's exact size. Scaled only when something requires it:
+//   • the first picture, when a size was asked for: that AREA at the picture's own shape
+//     (every edit model here keeps the edited picture's shape), on the 32-px grid so the
+//     edit, its latent and snapback's reference all line up;
+//   • any picture outside the envelope (over 4096² pixels, or a side under 256);
+//   • the extra references, when all of them together pass Ideogram's 20480-token budget
+//     (Ideogram's pipeline raises an error there; shrinking them is the friendlier answer,
+//     and the first picture — the one being edited — is never the one that gives way).
+// A picture whose size cannot be read (not a PNG/JPEG header) is left to ComfyUI.
+function ideogramRefPlan(refDims, asked) {
+  const tok = (d) => Math.floor(d.width / 32) * Math.floor(d.height / 32);
+  const plan = (refDims || []).map((d, i) => {
+    if (!d || !d.width || !d.height) return { scale: null, dims: null };
+    let scale = null;
+    if (i === 0 && asked) scale = ideogramCanvas(d.width, d.height, asked.width * asked.height, 32);
+    else if (d.width * d.height > IDEOGRAM_MAX_PIXELS || Math.min(d.width, d.height) < IDEOGRAM_MIN_SIDE) {
+      scale = ideogramCanvas(d.width, d.height, d.width * d.height, 32);
+    }
+    return { scale, dims: scale || d };
+  });
+  const first = plan[0] && plan[0].dims ? tok(plan[0].dims) : 0;
+  const rest = plan.slice(1).filter((p) => p.dims);
+  const restTok = rest.reduce((s, p) => s + tok(p.dims), 0);
+  if (restTok && first + restTok > IDEOGRAM_REF_TOKENS) {
+    const s = Math.sqrt(Math.max(0, IDEOGRAM_REF_TOKENS - first) / restTok);
+    for (const p of rest) {
+      p.scale = ideogramCanvas(p.dims.width, p.dims.height, p.dims.width * p.dims.height * s * s, 32);
+      p.dims = p.scale;
+    }
+  }
+  return plan;
+}
+
+// Ideogram 4.6 Dev — one checkpoint, both jobs: nothing attached = text to image; attached
+// pictures = an edit ("image 1", "image 2"… in the prompt, in attachment order; the first
+// is the one being edited, and the output comes back at its size). Flattened from
+// Comfy-Org's two templates, image_ideogram_4_6_text_to_image / _image_edit.
+//
+// The MAGIC PROMPT runs first unless ⚙ turns it off: the DiT was trained on structured
+// JSON captions, and the magic-prompt LoRA on the same Qwen3-VL-8B writes one — for text to
+// image in two passes (a brief, then the caption, told the canvas's aspect ratio), for an
+// edit in one pass that LOOKS at the references and writes an instruction caption. The
+// LoRA rides a LoraLoader with model strength 0 (only its CLIP side is used), and the
+// caption is encoded by the encoder WITHOUT it, as the node's tooltip requires. Sampling
+// follows the LoRA's own settings (temperature 0.7, top-k 20, top-p 0.8) with the run's
+// seed, so one seed reproduces one caption. A PreviewAny exposes the caption.
+//
+// SNAPBACK (edits, default on — Ideogram's CLI default too): the model regenerates every
+// pixel, so untouched regions drift a little, and the drift adds up over repeated edits.
+// Ideogram46Snapback pastes back every pixel the edit did not change. It only acts when the
+// output is the reference's size, which is why the first reference is scaled BEFORE the
+// graph rather than the output after it.
+function buildIdeogram46({ model, prompt, width, height, seed, steps, comp, refs, snapback }) {
+  const list = (refs || []).slice(0, IDEOGRAM_MAX_REFS);
+  const edit = list.length > 0;
+  const wf = {
+    "1": { class_type: "UNETLoader", inputs: { unet_name: model, weight_dtype: "default" } },
+    "2": { class_type: "CLIPLoader", inputs: { clip_name: comp.clip, type: "ideogram4", device: "default" } },
+    "3": { class_type: "VAELoader", inputs: { vae_name: comp.vae } },
+  };
+  const src = list.map((r, i) => {
+    wf[String(30 + i)] = { class_type: "LoadImage", inputs: { image: r.name } };
+    if (!r.scale) return [String(30 + i), 0];
+    wf[String(40 + i)] = scaleNode([String(30 + i), 0], r.scale.width, r.scale.height);
+    return [String(40 + i), 0];
+  });
+  let text = String(prompt || "").trim();
+  if (comp.lora) {
+    wf["20"] = { class_type: "LoraLoader", inputs: {
+      model: ["1", 0], clip: ["2", 0], lora_name: comp.lora, strength_model: 0, strength_clip: 1,
+    } };
+    const mp = { class_type: "Ideogram46MagicPrompt", inputs: {
+      clip: ["20", 1], prompt: text, seed, max_length: 8192, temperature: 0.7, top_k: 20, top_p: 0.8,
+    } };
+    // With references only their order and shapes matter (the node ignores width/height);
+    // without them the canvas's aspect ratio is what the brief is written for.
+    if (edit) src.forEach((s, i) => { mp.inputs[`images.image${i + 1}`] = s; });
+    else { mp.inputs.width = width; mp.inputs.height = height; }
+    wf["21"] = mp;
+    wf["22"] = { class_type: "PreviewAny", inputs: { source: ["21", 0] } };
+    text = ["21", 0];
+  }
+  wf["5"] = { class_type: "CLIPTextEncode", inputs: { clip: ["2", 0], text } };
+  let conditioning = ["5", 0], latent, sw = width, sh = height;
+  if (edit) {
+    // "keep resolution": each reference is encoded at its own size, and the third output is
+    // the first one's latent zeroed — the canvas the edit is drawn on.
+    const rml = { class_type: "ReferenceMultiLatent", inputs: { positive: ["5", 0], vae: ["3", 0], resolution: "keep resolution" } };
+    src.forEach((s, i) => { rml.inputs[`images.image${i}`] = s; });
+    wf["7"] = rml;
+    conditioning = ["7", 0];
+    latent = ["7", 2];
+    // The schedule's resolution shift reads the reference's size, as in the template.
+    wf["60"] = { class_type: "GetImageSize", inputs: { image: src[0] } };
+    sw = ["60", 0]; sh = ["60", 1];
+  } else {
+    wf["8"] = { class_type: "EmptyFlux2LatentImage", inputs: { width, height, batch_size: 1 } };
+    latent = ["8", 0];
+  }
+  wf["9"] = { class_type: "Ideogram4Scheduler", inputs: {
+    steps, width: sw, height: sh, mu: IDEOGRAM_MU, std: IDEOGRAM_STD, alpha: IDEOGRAM_ALPHA,
+  } };
+  wf["10"] = { class_type: "KSamplerSelect", inputs: { sampler_name: "euler" } };
+  wf["11"] = { class_type: "RandomNoise", inputs: { noise_seed: seed } };
+  wf["12"] = { class_type: "BasicGuider", inputs: { model: ["1", 0], conditioning } };
+  wf["13"] = { class_type: "SamplerCustomAdvanced", inputs: {
+    noise: ["11", 0], guider: ["12", 0], sampler: ["10", 0], sigmas: ["9", 0], latent_image: latent,
+  } };
+  wf["14"] = { class_type: "VAEDecode", inputs: { samples: ["13", 0], vae: ["3", 0] } };
+  let out = ["14", 0];
+  if (edit && snapback) {
+    wf["15"] = { class_type: "Ideogram46Snapback", inputs: {
+      image: out, reference: src[0], change_threshold: 15, blur: 8, feather: 60, shade_match: true,
+    } };
+    out = ["15", 0];
+  }
+  wf["16"] = { class_type: "SaveImage", inputs: { filename_prefix: comfyTag(), images: out } };
   return wf;
 }
 
@@ -10309,7 +10552,9 @@ async function generateComfyImage(req, res) {
     // 16 MP render is over a minute on its own: the whole image cap, not a slice of it.
     // SenseNova U1.6 at its 4 MP default: 50 guided steps of an 8B pixel-space expert, plus
     // the optional expander and up to five generate-and-review rounds.
-    const imageFloorSec = (H3IMG_RE.test(model) || SENSENOVA_RE.test(model)) ? 600 : FLUX3_RE.test(model) ? 300 : 60;
+    // Ideogram 4.6 Dev runs an 8B LLM twice (brief, then caption) before a render that can
+    // reach 16 MP — an edit keeps the photo's own size.
+    const imageFloorSec = (H3IMG_RE.test(model) || SENSENOVA_RE.test(model) || IDEOGRAM_RE.test(model)) ? 600 : FLUX3_RE.test(model) ? 300 : 60;
     const timeoutMs = (videoType || meshType || audioType)
       ? (reqTimeout === 0 ? 0 : Math.max(60, reqTimeout || 1800) * 1000)
       : Math.min(600, Math.max(imageFloorSec, reqTimeout || 120)) * 1000;
@@ -10354,6 +10599,9 @@ async function generateComfyImage(req, res) {
       // ran, for the done-line; the expander's answer is read off PreviewAny "54" and the
       // model's own critiques (self-correction) off "25".
       let sensenovaInfo = null;
+      // Ideogram 4.6 Dev: { magic, json, snapback, width, height, steps } — what ran, for the
+      // done-line; the magic prompt's caption is read off PreviewAny "22".
+      let ideogramInfo = null;
       let solAttnUsed = null;    // Sol-Attn mode actually applied ("bf16"/"int8_qk"/"int8_qk_pv")
       let solChunkUsed;           // MLP chunking actually applied
       let solAttnSkipped = false; // asked for, but ComfyUI-sol-attn is not on this worker
@@ -12286,6 +12534,49 @@ async function generateComfyImage(req, res) {
         workflow = buildH3Image({ model, caption, comp, imageNames, gen, out, seed });
         h3ImageInfo = { pe: peState, peModel: comp.pe, caption: peState === "on" ? caption : null,
           ratio: peRatio ? peRatio.join(":") : null, gen, out };
+      } else if (IDEOGRAM_RE.test(model)) {
+        // Ideogram 4.6 Dev: text→image, or an edit of the attached pictures ("image 1",
+        // "image 2"… in order; the first is the one edited and sets the output size). Like
+        // FLUX 3 it reads pictures as references, never as a start latent, and it has no
+        // negative prompt (no guidance) and no mask input — a painted 🖌 region is ignored.
+        if (!String(prompt || "").trim()) { sendJson(res, 400, { error: "Ideogram 4.6 needs a prompt — for an edit, say what to change in image 1." }); return; }
+        const json = ideogramJsonCaption(prompt);
+        const magic = opts.ideogramMagic !== false && !json;
+        const snapback = opts.ideogramSnapback !== false;
+        const comp = await ideogramCompanions(model, magic);
+        const refs = [];
+        let ow, oh;
+        if (isImg2Img) {
+          const list = images.slice(0, IDEOGRAM_MAX_REFS);
+          if (images.length > list.length) imagesUsed = list.length;
+          const refDims = list.map((b64) => imageDims(b64));
+          // A size that was ASKED for (⚙ or --size) carries its area over to the edited
+          // picture's shape; `width`/`height` always hold a value (the 1024² default), so the
+          // field being set is the signal, as for the other edit models.
+          const asked = (opts.width && opts.height) ? { width: Number(opts.width), height: Number(opts.height) } : null;
+          const bad = refDims.findIndex((d) => d && d.width && d.height && Math.max(d.width / d.height, d.height / d.width) > IDEOGRAM_MAX_ASPECT);
+          if (bad >= 0) {
+            sendJson(res, 400, { error: `Ideogram 4.6 takes pictures up to a 6:1 aspect ratio — image ${bad + 1} is ${refDims[bad].width}×${refDims[bad].height}. Crop it first.` });
+            return;
+          }
+          const plan = ideogramRefPlan(refDims, asked);
+          // Distinct filenames per reference — uploadImage's default name + overwrite
+          // would collapse them all down to the last image.
+          for (let ri = 0; ri < list.length; ri++) {
+            refs.push({ name: await uploadImage(list[ri], controller.signal, `${comfyTag()}_ig4ref${ri}.png`), scale: plan[ri].scale });
+          }
+          // The output is the first reference as the graph reads it: scaled, or its own size.
+          const d0 = plan[0] && plan[0].dims;
+          if (d0) { ow = d0.width; oh = d0.height; }
+        } else {
+          if (Math.max(width / height, height / width) > IDEOGRAM_MAX_ASPECT) {
+            sendJson(res, 400, { error: `Ideogram 4.6 renders aspect ratios up to 6:1 (asked ${width}×${height}).` });
+            return;
+          }
+          ({ width: ow, height: oh } = ideogramOutSize(width, height));
+        }
+        workflow = buildIdeogram46({ model, prompt, width: ow, height: oh, seed, steps: cfg.steps, comp, refs, snapback });
+        ideogramInfo = { magic: comp.lora, json, snapback: isImg2Img ? snapback : undefined, width: ow, height: oh, steps: cfg.steps };
       } else if (FLUX3_RE.test(model)) {
         // FLUX 3 Klein: text→image, or an edit against up to 10 references when images are
         // attached. Tested before the generic mask / img2img branches below: this model
@@ -12735,6 +13026,7 @@ async function generateComfyImage(req, res) {
           ? outputs[flux3Info.previewNode].text.join("").trim() || undefined
           : (h3ImageInfo && h3ImageInfo.caption)
             || (sensenovaInfo && sensenovaInfo.pe && outputs["54"] && Array.isArray(outputs["54"].text) ? outputs["54"].text.join("").trim() : "")
+            || (ideogramInfo && ideogramInfo.magic && outputs["22"] && Array.isArray(outputs["22"].text) ? outputs["22"].text.join("").trim() : "")
             || undefined;
         // SenseNova self-correction: every picture the model drew comes back, first pass
         // first — `passes` is how many — and its critiques, the text it wrote between them.
@@ -12748,9 +13040,12 @@ async function generateComfyImage(req, res) {
         const h3Mode = h3ImageInfo
           ? `${isImg2Img ? "edit:h3image" : "txt2img"} ${h3ImageInfo.out.width}x${h3ImageInfo.out.height}${h3ImageInfo.gen.width !== h3ImageInfo.out.width || h3ImageInfo.gen.height !== h3ImageInfo.out.height ? ` (rendered ${h3ImageInfo.gen.width}x${h3ImageInfo.gen.height})` : ""}, expander=${h3ImageInfo.pe === "on" ? `${h3ImageInfo.peModel} (${expandedPrompt ? expandedPrompt.length : 0} chars${h3ImageInfo.ratio ? `, ratio ${h3ImageInfo.ratio}` : ""})` : h3ImageInfo.pe}`
           : null;
-        console.log(`${ts} [comfy-gen] model=${model}${panoCfg ? `(${panoBase})` : ""}, mode=${h3Mode || snMode || (flux3Info ? `${isImg2Img ? "edit:flux3" : "txt2img"} ${flux3Info.width}x${flux3Info.height}${flux3Info.boxes ? ` +${flux3Info.boxes} boxes` : ""}` : mode)}${flux3Info ? `, upsampler=${flux3Info.upsampler ? `${flux3Info.upsampler}${expandedPrompt ? ` (${expandedPrompt.length} chars)` : " (no caption read back)"}` : "off"}` : ""}, sampler=${h3ImageInfo || sensenovaInfo ? "euler/simple" : `${c.sampler}/${c.scheduler}`}, cfg=${h3ImageInfo ? 1 : sensenovaInfo ? sensenovaInfo.cfg : flux3Info ? flux3Info.cfg : c.cfg}${c.guidance != null ? `, guidance=${c.guidance}` : ""}, steps=${h3ImageInfo ? H3IMG_STEPS : sensenovaInfo ? sensenovaInfo.steps : c.steps}, images=${outImages.length}`);
+        const igMode = ideogramInfo
+          ? `${isImg2Img ? "edit:ideogram" : "txt2img"} ${ideogramInfo.width || "?"}x${ideogramInfo.height || "?"}, magic=${ideogramInfo.magic ? `${ideogramInfo.magic} (${expandedPrompt ? expandedPrompt.length : 0} chars)` : ideogramInfo.json ? "skipped (JSON caption)" : "off"}${isImg2Img ? `, snapback=${ideogramInfo.snapback ? "on" : "off"}` : ""}`
+          : null;
+        console.log(`${ts} [comfy-gen] model=${model}${panoCfg ? `(${panoBase})` : ""}, mode=${h3Mode || snMode || igMode || (flux3Info ? `${isImg2Img ? "edit:flux3" : "txt2img"} ${flux3Info.width}x${flux3Info.height}${flux3Info.boxes ? ` +${flux3Info.boxes} boxes` : ""}` : mode)}${flux3Info ? `, upsampler=${flux3Info.upsampler ? `${flux3Info.upsampler}${expandedPrompt ? ` (${expandedPrompt.length} chars)` : " (no caption read back)"}` : "off"}` : ""}, sampler=${h3ImageInfo || sensenovaInfo ? "euler/simple" : `${c.sampler}/${c.scheduler}`}, cfg=${h3ImageInfo ? 1 : sensenovaInfo ? sensenovaInfo.cfg : flux3Info ? flux3Info.cfg : c.cfg}${c.guidance != null ? `, guidance=${c.guidance}` : ""}, steps=${h3ImageInfo ? H3IMG_STEPS : sensenovaInfo ? sensenovaInfo.steps : c.steps}, images=${outImages.length}`);
         const mediaIds = toGallery("image", outImages, null, { ...galleryMeta, expandedPrompt,
-          width: panoDims?.w || flux3Info?.width || h3ImageInfo?.out.width || sensenovaInfo?.out.width || width, height: panoDims?.h || flux3Info?.height || h3ImageInfo?.out.height || sensenovaInfo?.out.height || height });
+          width: panoDims?.w || flux3Info?.width || h3ImageInfo?.out.width || sensenovaInfo?.out.width || ideogramInfo?.width || width, height: panoDims?.h || flux3Info?.height || h3ImageInfo?.out.height || sensenovaInfo?.out.height || ideogramInfo?.height || height });
         sendJson(res, 200, { images: outImages, mediaIds, model, seed, precisionNote, precisionUsed, upscaleModel: upscaleInfo?.model || undefined, upscaleScale: upscaleInfo?.scale || undefined, upscaleResizeOnly: upscaleInfo?.resizeOnly || undefined, upscaleDenoise: upscaleInfo?.denoise || undefined, restoreModel: upscaleInfo?.restoreModel || undefined, panoLora: panoLoraUsed || undefined, panoLoraSkipped: panoLoraSkipped || undefined, krea2Lora: krea2LoraInfo || undefined, imagesUsed: imagesUsed || undefined,
           expandedPrompt, flux3Upsampler: flux3Info ? (flux3Info.upsampler || false) : undefined,
           flux3Boxes: flux3Info && flux3Info.boxes ? flux3Info.boxes : undefined,
@@ -12765,8 +13060,14 @@ async function generateComfyImage(req, res) {
             pe: !!sensenovaInfo.pe, selfCorrect: sensenovaInfo.selfCorrect,
             passes: sensenovaInfo.selfCorrect ? outImages.length : undefined, critique: snCritique,
           } : undefined,
-          width: (h3ImageInfo || sensenovaInfo) ? (h3ImageInfo || sensenovaInfo).out.width : undefined,
-          height: (h3ImageInfo || sensenovaInfo) ? (h3ImageInfo || sensenovaInfo).out.height : undefined });
+          // Ideogram 4.6 Dev: whether the magic prompt wrote the caption (expandedPrompt is
+          // its JSON), or a typed JSON caption made it unnecessary, and whether snapback ran.
+          ideogram: ideogramInfo ? {
+            magic: !!ideogramInfo.magic, json: ideogramInfo.json || undefined,
+            snapback: ideogramInfo.snapback, steps: ideogramInfo.steps,
+          } : undefined,
+          width: (h3ImageInfo || sensenovaInfo) ? (h3ImageInfo || sensenovaInfo).out.width : ideogramInfo ? ideogramInfo.width : undefined,
+          height: (h3ImageInfo || sensenovaInfo) ? (h3ImageInfo || sensenovaInfo).out.height : ideogramInfo ? ideogramInfo.height : undefined });
       }
     } finally {
       clearTimeout(timeout);
