@@ -8,7 +8,7 @@ import { saveTabs, saveChat, syncPersonaEditable } from './settings.js';
 import { resolvePersonaText, DEFAULT_PERSONALITY } from './presets.js';
 import { stopSpeech } from './speech.js';
 import { dbLoadTabs, dbLoadActiveTabId, migrateFromLocalStorage, dbDeleteDatabase } from './db.js';
-import { genId, isMediaRef, galleryUrl, galleryThumbUrl } from './utils.js';
+import { genId, isMediaRef, galleryUrl, galleryThumbUrl, formatTimestamp, formatTimestampShort } from './utils.js';
 import { t, composerAiName } from './i18n.js';
 import { tabActiveJobCount, cancelTabJobs } from './bg-jobs.js';   // Option B: warn + cancel jobs on delete
 
@@ -579,6 +579,33 @@ function removeTagContextMenu() {
   document.querySelectorAll(".tagContextMenu").forEach((el) => el.remove());
 }
 
+// When the chat's last bubble was written (0 = no bubble carries a time).
+function lastBubbleTime(tab) {
+  const messages = tab.messages || [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    // isTranslation: the old separate translation message, which draws no bubble.
+    if (messages[i]?.timestamp && !messages[i].isTranslation) return messages[i].timestamp;
+  }
+  return 0;
+}
+
+function setTabTime(el, tab) {
+  const ts = lastBubbleTime(tab);
+  el.textContent = formatTimestampShort(ts);   // empty → the line takes no room (CSS :empty)
+  // Dashes like the line itself; formatTimestamp's slashes are the bubbles' own style.
+  el.title = ts ? t("tabs_lastMessageAt", { time: formatTimestamp(ts).replaceAll("/", "-") }) : "";
+}
+
+// Every change to a chat ends in saveTabs(), which calls this. Only the small line is
+// touched: rebuilding the strip would drop its scroll position and an open rename box.
+export function refreshTabTimes() {
+  dom.chatTabsEl.querySelectorAll(".chatTab").forEach((tabButton) => {
+    const el = tabButton.querySelector(".tabTime");
+    const tab = state.tabs.find((tb) => String(tb.id) === tabButton.dataset.tabId);
+    if (el && tab) setTabTime(el, tab);
+  });
+}
+
 export function renderTabs() {
   dom.chatTabsEl.innerHTML = "";
 
@@ -662,6 +689,11 @@ export function renderTabs() {
       startTabRename(tab);
     });
     tabContent.appendChild(title);
+
+    const time = document.createElement("div");
+    time.className = "tabTime";
+    setTabTime(time, tab);
+    tabContent.appendChild(time);
 
     if (tab.tags && tab.tags.length > 0) {
       const tagsRow = document.createElement("div");

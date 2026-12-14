@@ -365,6 +365,17 @@ export function formatTimestamp(ts) {
   return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+// The same clock for tight spots (the small line on a chat tab): no seconds, and the
+// year only when it is not this one — "12-13 14:35", "2025-12-13".
+export function formatTimestampShort(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const pad = (n) => String(n).padStart(2, "0");
+  const day = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  if (d.getFullYear() !== new Date().getFullYear()) return `${d.getFullYear()}-${day}`;
+  return `${day} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 // Download/caption filename for a piece of media: the owning message's timestamp +
 // kind (+ index when the message holds several), e.g. "20260620-130910-image.png".
 // A given `name` (e.g. an uploaded file's own name) wins, kept with its extension.

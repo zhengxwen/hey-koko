@@ -1907,10 +1907,12 @@ button.secondary:disabled {
 }
 
 /* ===== Tab Tags ===== */
+/* The tab bar is a fixed 88px, and a tab can hold a title, the time and two rows of
+   tags: these lines are packed tight so that such a tab still ends inside the bar. */
 .tabContent {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
   min-width: 0;
   flex: 1;
 }
@@ -1919,9 +1921,26 @@ button.secondary:disabled {
   /* min-width:0 lets this flex child shrink below its text width so the ellipsis
      actually kicks in (flex items default to min-width:auto = full content width). */
   min-width: 0;
+  line-height: 1.25;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* When the chat's last bubble was written (tabs.js setTabTime). */
+.tabTime {
+  font-size: 10px;
+  line-height: 1.1;
+  font-weight: 500;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabTime:empty {
+  display: none;
 }
 
 .tabTags {

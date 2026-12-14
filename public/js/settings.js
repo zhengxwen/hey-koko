@@ -4,7 +4,7 @@
 // Settings persistence
 import { dom, state } from './state.js';
 import { SETTINGS_KEY } from './constants.js';
-import { getActiveTab } from './tabs.js';
+import { getActiveTab, refreshTabTimes } from './tabs.js';
 import { dbSaveTabs } from './db.js';
 import { t } from './i18n.js';
 // Circular at module level (presets.js imports back from here) — fine, both sides
@@ -334,6 +334,7 @@ let _vaultSaveHook = null;
 export function setVaultSaveHook(fn) { _vaultSaveHook = fn; }
 
 export function saveTabs() {
+  refreshTabTimes();
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(() => {
     _saveTimer = null;
@@ -349,6 +350,7 @@ export function saveTabs() {
 // unlike the debounced saveTabs, which fires later and swallows the error. Cancels
 // any pending debounced write so the two don't race.
 export function saveTabsNow() {
+  refreshTabTimes();
   if (_saveTimer) { clearTimeout(_saveTimer); _saveTimer = null; }
   if (_vaultSaveHook) _vaultSaveHook();
   return dbSaveTabs(_serializeTabs(), state.activeTabId);
