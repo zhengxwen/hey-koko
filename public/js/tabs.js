@@ -579,30 +579,32 @@ function removeTagContextMenu() {
   document.querySelectorAll(".tagContextMenu").forEach((el) => el.remove());
 }
 
-// When the chat's last bubble was written (0 = no bubble carries a time).
-function lastBubbleTime(tab) {
-  const messages = tab.messages || [];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    // isTranslation: the old separate translation message, which draws no bubble.
-    if (messages[i]?.timestamp && !messages[i].isTranslation) return messages[i].timestamp;
-  }
-  return 0;
-}
-
-function setTabTime(el, tab) {
-  const ts = lastBubbleTime(tab);
-  el.textContent = formatTimestampShort(ts);   // empty → the line takes no room (CSS :empty)
+// The small line under a tab's title (when its last bubble was written) and the tab's
+// tooltip: title, first and last time (one line when they are the same message), how
+// many messages.
+function setTabTime(tabButton, tab) {
+  const line = tabButton.querySelector(".tabTime");   // empty → takes no room (CSS :empty)
+  if (isSealedTab(tab)) { line.textContent = ""; tabButton.title = t("vault_tabSealedTip"); return; }
+  // isTranslation: the old separate translation message, which draws no bubble.
+  const bubbles = (tab.messages || []).filter((m) => m && !m.isTranslation);
+  const times = bubbles.map((m) => m.timestamp).filter(Boolean);
   // Dashes like the line itself; formatTimestamp's slashes are the bubbles' own style.
-  el.title = ts ? t("tabs_lastMessageAt", { time: formatTimestamp(ts).replaceAll("/", "-") }) : "";
+  const full = (ts) => formatTimestamp(ts).replaceAll("/", "-");
+  line.textContent = formatTimestampShort(times.at(-1));
+  const lines = [tab.vault ? `${t("vault_tabTip")} · ${tab.title}` : tab.title];
+  if (times.length === 1) lines.push(t("tabs_onlyMessageAt", { time: full(times[0]) }));
+  else if (times.length) lines.push(t("tabs_firstMessageAt", { time: full(times[0]) }), t("tabs_lastMessageAt", { time: full(times.at(-1)) }));
+  if (bubbles.length) lines.push(t("tabs_messageCount", { n: bubbles.length }));
+  tabButton.title = lines.join("\n");
 }
 
-// Every change to a chat ends in saveTabs(), which calls this. Only the small line is
-// touched: rebuilding the strip would drop its scroll position and an open rename box.
+// Every change to a chat ends in saveTabs(), which calls this. Only the small line and
+// the tooltip are touched: rebuilding the strip would drop its scroll position and an
+// open rename box.
 export function refreshTabTimes() {
   dom.chatTabsEl.querySelectorAll(".chatTab").forEach((tabButton) => {
-    const el = tabButton.querySelector(".tabTime");
     const tab = state.tabs.find((tb) => String(tb.id) === tabButton.dataset.tabId);
-    if (el && tab) setTabTime(el, tab);
+    if (tab) setTabTime(tabButton, tab);
   });
 }
 
@@ -616,7 +618,6 @@ export function renderTabs() {
     tabButton.tabIndex = 0;
     tabButton.setAttribute("aria-selected", tab.id === state.activeTabId ? "true" : "false");
     const sealed = isSealedTab(tab);
-    tabButton.title = sealed ? t("vault_tabSealedTip") : tab.vault ? `${t("vault_tabTip")} · ${tab.title}` : tab.title;
     if (tab.vault) tabButton.classList.add("isVault");
     if (sealed) tabButton.classList.add("isSealed");
     tabButton.draggable = true;
@@ -692,7 +693,6 @@ export function renderTabs() {
 
     const time = document.createElement("div");
     time.className = "tabTime";
-    setTabTime(time, tab);
     tabContent.appendChild(time);
 
     if (tab.tags && tab.tags.length > 0) {
@@ -749,6 +749,7 @@ export function renderTabs() {
     }
 
     tabButton.appendChild(tabContent);
+    setTabTime(tabButton, tab);
 
     const actionsCol = document.createElement("div");
     actionsCol.className = "tabActions";
