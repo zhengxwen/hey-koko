@@ -1023,9 +1023,18 @@ function meshTypeOf(model) {
 // through the UNET/checkpoint lists a dropdown entry is drawn from, so they cannot
 // arrive here. `/dit/` is belt-and-braces for the day one of them moves.
 const MUSIC3_RE = /minimax.?music.?3/i;
+// ACE Music v1 Flash — the second song model, and unlike Music 3 a CHECKPOINT: one
+// file (Comfy-Org's ace_music_v1_flash_int8_convrot) carries the looped Qwen3.5-2B
+// planner/composer, the DiT and the audio decoder, so there are no companions to
+// resolve. Being a checkpoint is also why every "plain checkpoint" list (the txt2img
+// dropdown, the panorama bases) has to skip it by audioTypeOf — it would otherwise
+// show up there as an image model.
+const ACE_MUSIC_FLASH_RE = /ace.?music.?v?1.?flash/i;
+const ACE_MUSIC_FLASH_NODES = ["AceMusicFlashGenerateABC", "TextEncodeAceMusicFlash", "EmptyAceMusicFlashLatentAudio"];
 function audioTypeOf(model) {
   if (!model) return null;
   if (MUSIC3_RE.test(model) && /dit/i.test(model)) return "minimax-music3";
+  if (ACE_MUSIC_FLASH_RE.test(model)) return "ace-music-flash";
   return null;
 }
 
@@ -2172,6 +2181,10 @@ function isModelReady(name, group, type) {
   // decoded to 44.1 kHz stereo. The LM ended one of them early at 51 s, which is the
   // documented behaviour, not a failure.
   if (MUSIC3_RE.test(name)) return true;
+  // ACE Music v1 Flash — verified on the Spark (ComfyUI 0.49.1, 2026-12-14): six 60 s
+  // songs (instrumental / Mandarin / English, two seeds each) through the official
+  // template's graph, 35–40 s apiece, lyrics transcribed back correctly.
+  if (ACE_MUSIC_FLASH_RE.test(name)) return true;
   const b = precisionBase(name);
   // Before the READY list: /hunyuan/ there would wrongly claim the 3D checkpoint
   // for HunyuanVideo's entry — match it explicitly instead.
@@ -2509,10 +2522,14 @@ async function proxyComfyModels(req, res) {
     // (.glb/.spz), so these must never fall into the pixel pipelines. Each chain is
     // gated on its node set (comfyHasNodes, same policy as MSR/Union: an entry that
     // always errors is worse than no entry) plus at least one weight on disk.
-    // Audio-only generators (MiniMax Music 3). Their own group: everything the video
-    // path offers — size, fps, frame grid, interpolation, codec — is meaningless here,
-    // and the result is a file you play rather than look at.
-    const audioModels = all.filter((n) => audioTypeOf(n)).map((n) => ({ name: n, type: audioTypeOf(n) }));
+    // Audio-only generators (MiniMax Music 3, ACE Music v1 Flash). Their own group:
+    // everything the video path offers — size, fps, frame grid, interpolation, codec —
+    // is meaningless here, and the result is a file you play rather than look at.
+    // Flash's nodes landed in core ComfyUI after 0.48.2, so a box with the checkpoint
+    // but an older ComfyUI would offer an entry that always errors — gate it on them.
+    const aceFlashOk = all.some((n) => audioTypeOf(n) === "ace-music-flash") && await comfyHasNodes(ACE_MUSIC_FLASH_NODES);
+    const audioModels = all.filter((n) => audioTypeOf(n) && (audioTypeOf(n) !== "ace-music-flash" || aceFlashOk))
+      .map((n) => ({ name: n, type: audioTypeOf(n) }));
     const meshModels = [];
     const hunyuan3dCkpt = ckpts.find((n) => meshTypeOf(n) === "hunyuan3d");
     if (hunyuan3dCkpt && await comfyHasNodes(["EmptyLatentHunyuan3Dv2", "Hunyuan3Dv2Conditioning", "VAEDecodeHunyuan3D", "VoxelToMesh", "SaveGLB"])) {
@@ -2615,7 +2632,7 @@ async function proxyComfyModels(req, res) {
     // Checkpoints that are COMPANIONS to another model rather than something to
     // txt2img list: plain checkpoints (excluding edit/video/HiDream/companions) +
     // HiDream-I1 (a diffusion model loaded specially with QuadrupleCLIPLoader).
-    const plainCkpts = ckpts.filter((n) => !editTypeOf(n) && !videoTypeOf(n) && !meshTypeOf(n) && !/hidream/i.test(n) && !SENSENOVA_RE.test(n) && !isCompanionModel(n));
+    const plainCkpts = ckpts.filter((n) => !editTypeOf(n) && !videoTypeOf(n) && !meshTypeOf(n) && !audioTypeOf(n) && !/hidream/i.test(n) && !SENSENOVA_RE.test(n) && !isCompanionModel(n));
     const hidreamImage = all.filter((n) => /hidream.?i1/i.test(n));
     // HiDream-O1 (pixel-space UiT): a CheckpointLoaderSimple model that does BOTH
     // txt2img and reference editing — surfaced in the main image list (attach an
@@ -2738,7 +2755,7 @@ async function proxyComfyModels(req, res) {
     // Qwen-Image is deliberately left out — its graph has pieces this one does not
     // replicate, and offering it would produce a workflow that fails at run time.
     const panoBases = [
-      ...ckpts.filter((n) => !editTypeOf(n) && !videoTypeOf(n) && !meshTypeOf(n)
+      ...ckpts.filter((n) => !editTypeOf(n) && !videoTypeOf(n) && !meshTypeOf(n) && !audioTypeOf(n)
         && !/hidream/i.test(n) && !isCompanionModel(n)),
       ...unets.filter((n) => (/z.?image/i.test(n) || /boogu/i.test(n)) && !editTypeOf(n)),
     ];
@@ -6793,6 +6810,79 @@ function buildMiniMaxMusic3({ model, caption, lyrics, seconds, seed, cfgScale, t
     : { class_type: "SaveAudio", inputs: { audio: ["8", 0], filename_prefix: outDir(OUT_AUDIO) } };
   return wf;
 }
+
+// ── ACE Music v1 Flash ────────────────────────────────────────────────────────
+// Caption + lyrics → a song, from ComfyUI's official audio_ace_music_flash template
+// (templates 0.11.136), flattened, and verified end-to-end on the Spark.
+//
+// Three stages, all driven by the one checkpoint's language model before the sampler
+// ever runs:
+//   1. GenerateABC writes a YAML PLAN (bpm / key / metre / language) and an ABC SCORE
+//      (melody + chord symbols). The template wires both into the encoder — "best
+//      structure" per its own note — and so does this graph.
+//   2. TextEncodeAceMusicFlash follows that plan + score and writes the music tokens
+//      (25 per second). use_abc is off because the score is supplied, not missing.
+//   3. KSampler (ab3 / simple / 15 steps / cfg 1) turns the tokens into a latent; the
+//      negative is the zeroed positive, as with Music 3.
+//
+// LENGTH is NOT a ceiling here, unlike Music 3: ComfyUI writes the requested duration
+// into the plan (overwriting whatever the LM proposed), so the song is composed to that
+// length and nearly always fills it (six 60 s requests came back 59.2–60 s). The
+// encoder still reports what it actually produced on its `seconds` output, and that is
+// what sizes the latent — same wiring as Music 3, for the same reason.
+//
+// Empty lyrics (or lyrics that are only [tags]) become "[Instrumental]" inside the
+// tokenizer. That is the documented instrumental switch, and in the A/B it was the one
+// that kept vocals out where Music 3's caption-only route leaked them.
+//
+// The sampling settings of the LM stages are sent explicitly at the template's values
+// rather than left to node defaults, so an upstream default change cannot silently
+// move the recipe the golden graph was captured from. One seed drives every stage.
+const ACE_FLASH_ABC_SAMPLING = { abc_temperature: 0.7, abc_top_k: 30, abc_top_p: 0.9, abc_repetition_penalty: 1.005, abc_penalty_window: 100, loop_depth: 2 };
+function buildAceMusicFlash({ model, caption, lyrics, seconds, seed, steps, cfg, sampler, scheduler, format }) {
+  const wf = {
+    "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: model } },
+    "2": { class_type: "AceMusicFlashGenerateABC", inputs: {
+      clip: ["1", 1], caption, lyrics, duration: seconds, seed, max_abc_tokens: 8192,
+      plan_mode: "generate",
+      "plan_mode.plan_temperature": 1.0, "plan_mode.plan_top_k": 30, "plan_mode.plan_top_p": 0.9,
+      "plan_mode.plan_repetition_penalty": 1.0, "plan_mode.plan_penalty_window": 0,
+      ...ACE_FLASH_ABC_SAMPLING,
+    } },
+    "3": { class_type: "TextEncodeAceMusicFlash", inputs: {
+      clip: ["1", 1], caption, lyrics, duration: seconds, seed, use_abc: false,
+      plan_mode: "use supplied plan", "plan_mode.plan": ["2", 1], abc: ["2", 0],
+      music_temperature: 1.0, music_top_k: 100, music_top_p: 0.95, music_repetition_penalty: 1.2, music_penalty_window: 50,
+      ...ACE_FLASH_ABC_SAMPLING,
+    } },
+    "4": { class_type: "ConditioningZeroOut", inputs: { conditioning: ["3", 0] } },
+    "5": { class_type: "EmptyAceMusicFlashLatentAudio", inputs: { seconds: ["3", 1], batch_size: 1 } },
+    "6": { class_type: "KSampler", inputs: {
+      model: ["1", 0], positive: ["3", 0], negative: ["4", 0], latent_image: ["5", 0],
+      seed, steps, cfg, sampler_name: sampler, scheduler, denoise: 1,
+    } },
+    "7": { class_type: "VAEDecodeAudio", inputs: { samples: ["6", 0], vae: ["1", 2] } },
+  };
+  wf["8"] = format === "mp3"
+    ? { class_type: "SaveAudioMP3", inputs: { audio: ["7", 0], filename_prefix: outDir(OUT_AUDIO), quality: "V0" } }
+    : { class_type: "SaveAudio", inputs: { audio: ["7", 0], filename_prefix: outDir(OUT_AUDIO) } };
+  return wf;
+}
+
+// The Flash tokenizer cuts "# Caption\n{caption}\n\n# Lyric\n{lyrics}\n" at 4096
+// characters WITHOUT a word — the tail of the lyrics just disappears from the song. It
+// strips each lyric line and swaps tag-only lyrics for "[Instrumental]" first, and
+// counts Python code points; this mirrors all three so the limit is checked exactly.
+function aceFlashPromptChars(caption, lyrics) {
+  // Python's str.splitlines(): its line boundaries, not just \n, and no empty element
+  // after a trailing break (JS split leaves one, which would count an extra "\n").
+  const lines = String(lyrics || "").split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/);
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  let lyr = lines.map((l) => l.trim()).join("\n");
+  if (!lyr.replace(/\[[^\]]*\]/g, "").trim()) lyr = "[Instrumental]";
+  return [...`# Caption\n${String(caption || "").trim()}\n\n# Lyric\n${lyr}\n`].length;
+}
+const ACE_FLASH_PROMPT_LIMIT = 4096;
 
 function buildLtxVideo(args) {
   const comp = args.comp || {};
@@ -11829,7 +11919,7 @@ async function generateComfyImage(req, res) {
           comfyEnum("UNETLoader", "unet_name").catch(() => []),
         ]);
         const eligible = [
-          ...panoCkpts.filter((n) => !editTypeOf(n) && !videoTypeOf(n) && !meshTypeOf(n)
+          ...panoCkpts.filter((n) => !editTypeOf(n) && !videoTypeOf(n) && !meshTypeOf(n) && !audioTypeOf(n)
             && !/hidream/i.test(n) && !isCompanionModel(n)),
           ...panoUnets.filter((n) => (/z.?image/i.test(n) || /boogu/i.test(n)) && !editTypeOf(n)),
         ];
@@ -11941,6 +12031,38 @@ async function generateComfyImage(req, res) {
           imageName: panoImageName,
           outpaintDenoise: panoOutpaintUsed || 0.85,
           seamRepair: opts.panoSeamRepair !== false });
+      } else if (audioType === "ace-music-flash") {
+        // ACE Music v1 Flash: caption + lyrics → a song (see buildAceMusicFlash).
+        // Attachments are ignored — no image, video or audio input in this graph either.
+        const caption = prompt || "";
+        const lyrics = typeof opts.lyrics === "string" ? opts.lyrics : "";
+        const chars = aceFlashPromptChars(caption, lyrics);
+        if (chars > ACE_FLASH_PROMPT_LIMIT) {
+          sendJson(res, 400, { error: `ACE Music Flash reads at most ${ACE_FLASH_PROMPT_LIMIT} characters of description + lyrics, and this is ${chars}. `
+            + "Beyond that it silently drops the end of the lyrics — shorten the description or the lyrics." });
+          return;
+        }
+        // The length is the song's length here, not a ceiling (see the builder). Same
+        // 120 s default as Music 3 so ⚙'s "Auto (120)" is true for both; the node's own
+        // range ends at 600 s.
+        const wantSec = Number(opts.lengthSec) > 0 ? Number(opts.lengthSec)
+          : Number(opts.musicSeconds) > 0 ? Number(opts.musicSeconds) : 120;
+        const musicSec = Math.min(600, Math.max(1, wantSec));
+        // Template values, not resolveConfig's SD1.5 fallback (familyPreset has no
+        // branch for it — the Music 3 trap). ⚙ fields still override one by one.
+        const musicSteps = opts.steps > 0 ? opts.steps : 15;
+        const musicCfg = opts.cfg != null ? Number(opts.cfg) : 1;
+        workflow = buildAceMusicFlash({
+          model, caption, lyrics, seconds: musicSec, seed,
+          steps: musicSteps, cfg: musicCfg,
+          sampler: opts.sampler || "ab3", scheduler: opts.scheduler || "simple",
+          format: opts.musicFormat === "mp3" ? "mp3" : "flac",
+        });
+        musicInfo = { seconds: musicSec, steps: musicSteps, cfg: musicCfg,
+          lyrics: !!(lyrics && lyrics.trim()), format: opts.musicFormat === "mp3" ? "mp3" : "flac",
+          // The weights' Community License requires "ACE Music" linked to acemusic.ai
+          // wherever its music is created or played; the client puts it on the done-line.
+          attribution: { text: "ACE Music", url: "https://acemusic.ai" } };
       } else if (audioType) {
         // MiniMax Music 3: caption (the prompt) + lyrics (⚙ / --lyrics) → a song.
         // Attachments are ignored — this graph has no image, video or audio input.
@@ -12998,7 +13120,8 @@ async function generateComfyImage(req, res) {
         const mediaIds = toGallery("audio", outAudios, audioMime, { ...galleryMeta, seconds: realSec || undefined });
         sendJson(res, 200, { audios: outAudios, mediaIds, audioMime, model, seed, precisionNote, precisionUsed,
           seconds: realSec ? Math.round(realSec * 10) / 10 : undefined,
-          maxSeconds: musicInfo?.seconds, hasLyrics: musicInfo?.lyrics || undefined });
+          maxSeconds: musicInfo?.seconds, hasLyrics: musicInfo?.lyrics || undefined,
+          attribution: musicInfo?.attribution });
       } else if (videoType) {
         console.log(`${ts} [comfy-gen] model=${model}, mode=video:${videoType}${isImg2Img ? "(i2v)" : "(t2v)"}, ${videoDims ? videoDims.width + "x" + videoDims.height : "?"}, videos=${outVideos.length}`);
         // Ran to completion but no video file came back — tell the client why rather

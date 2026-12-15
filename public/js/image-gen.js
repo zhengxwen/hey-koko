@@ -109,7 +109,8 @@ function comfyOverrides() {
   // 3D mesh knobs (each read by exactly one chain; harmless elsewhere).
   // meshDetail is shared: Hunyuan3D's octree_resolution and SplatToMesh's density
   // grid are the same idea, so one knob drives whichever mesher is running.
-  // MiniMax Music 3 knobs. lyrics is sent even when blank-looking is fine — an empty
+  // Song knobs (MiniMax Music 3 / ACE Music v1 Flash; cfg-scale and tiled are Music 3's
+  // alone and hidden for Flash). lyrics is sent even when blank-looking is fine — an empty
   // string is dropped, because "" and "absent" mean the same thing to the graph.
   const lyrics = (dom.comfyParamLyrics?.value || "").trim();
   if (lyrics) ov.lyrics = dom.comfyParamLyrics.value;   // raw, not trimmed: leading tags/blank lines are structure
@@ -2189,7 +2190,7 @@ export async function generateMesh(parsed, model, tabId = state.activeTabId, ins
   }
 }
 
-// Music generation (MiniMax Music 3) — the leanest of the three specialised paths:
+// Music generation (MiniMax Music 3, ACE Music v1 Flash) — the leanest of the three specialised paths:
 // no attachments, no size, no frame grid, no codec tail. The prompt is the CAPTION
 // (style / mood / vocals / arrangement) and ⚙ "Lyrics" carries the words; the result
 // is a song, rendered with the same <audio> player /voice results use.
@@ -2302,9 +2303,15 @@ export async function generateMusic(parsed, model, tabId = state.activeTabId, in
       const usedModel = modelWithTier(data.model, musicModelLabel, data.precisionUsed);
       // The model chooses where the song ends, so the length is REPORTED, never assumed.
       const dur = data.seconds ? `${data.seconds}s` : "?";
+      // A model whose weights license asks for a linked credit wherever its music is made
+      // or played (ACE Music v1 Flash: "ACE Music" → acemusic.ai) sends it along; it goes
+      // on the done-line, the one place every song bubble shows.
+      const credit = data.attribution && data.attribution.text && /^https:\/\//.test(data.attribution.url || "")
+        ? ` · [${data.attribution.text}](${data.attribution.url})` : "";
       let doneLine = t("msg_musicDone", { dur }, plang)
         + (count > 1 ? ` ${i + 1}/${count}` : "")
-        + (usedModel ? ` · ${usedModel}` : "");
+        + (usedModel ? ` · ${usedModel}` : "")
+        + credit;
       if (typeof data.seed === "number") doneLine += `\n${t("msg_seedUsed", { seed: data.seed }, plang)}`;
       emit({
         role: "assistant",

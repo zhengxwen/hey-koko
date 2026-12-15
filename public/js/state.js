@@ -310,7 +310,7 @@ export const state = {
   bgDrawerOpen: false,               // whether the Background Jobs drawer is visible
   comfyModelGroups: [],              // [{key,items}] per model type — feeds the 4-column picker
   comfyVideoModels: new Set(),       // ComfyUI model names that generate video
-  comfyMusicModels: new Set(),       // ComfyUI model names whose output is AUDIO ONLY (MiniMax Music 3).
+  comfyMusicModels: new Set(),       // ComfyUI model names whose output is AUDIO ONLY (MiniMax Music 3, ACE Music v1 Flash).
                                      // NOT comfyAudioModels — that one is video models whose clip has sound.
   comfySamplerTunable: new Set(),    // video models whose ⚙ sampler/steps/cfg reach the graph (server-decided)
   comfyVideoInModels: new Set(),     // ComfyUI video models that need a SOURCE video (fps follows source)

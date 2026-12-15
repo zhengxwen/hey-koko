@@ -1007,12 +1007,12 @@
             <span id="comfyParamKeepBackgroundLabel">Keep photo background (Hunyuan3D)</span>
           </label>
           <label>
-            <span id="comfyParamLyricsLabel" title="MiniMax Music 3 only. The words to be sung. Section tags are what actually shape the song — [Intro] [Verse] [Pre-Chorus] [Chorus] [Post-Chorus] [Bridge] [Instrumental] [Solo] [Outro] — while the lyric text itself only carries mood. Leave this empty (or write nothing but tags) for an instrumental, and say so in the prompt as well: the model has been trained overwhelmingly on songs with vocals, so silence here is not by itself an instruction.">Lyrics (Music 3)</span>
+            <span id="comfyParamLyricsLabel" title="Song models only (MiniMax Music 3, ACE Music v1 Flash). The words to be sung. Section tags are what shape the song — [Intro] [Verse] [Pre-Chorus] [Chorus] [Post-Chorus] [Bridge] [Instrumental] [Solo] [Outro]. For an instrumental, leave this empty (or write nothing but tags): ACE Music Flash then switches to instrumental by itself, while MiniMax Music 3 also needs it said in the prompt and can still slip vocals in. ACE Music Flash reads at most 4,096 characters of prompt and lyrics together.">Lyrics (songs)</span>
             <textarea id="comfyParamLyrics" rows="4" placeholder="[Intro]&#10;...&#10;&#10;[Verse]&#10;..."></textarea>
           </label>
           <label>
-            <span id="comfyParamMusicSecondsLabel" title="MiniMax Music 3 only. The MAXIMUM length in seconds (up to 360). It is a ceiling, not a target: the model decides where the song ends and often stops earlier. Longer songs cost proportionally more time — roughly 3 seconds of compute per second of music.">Max song length (seconds)</span>
-            <input id="comfyParamMusicSeconds" type="number" min="1" max="360" step="1" placeholder="Auto (120)" />
+            <span id="comfyParamMusicSecondsLabel" title="Song models only. ACE Music v1 Flash: the length the song is composed to (up to 600) — it nearly always fills it. MiniMax Music 3: a MAXIMUM (up to 360) — the model decides where the song ends and often stops earlier. Longer songs cost proportionally more time: roughly 0.6 s of compute per second of music for Flash, about 3 s for Music 3.">Song length (seconds)</span>
+            <input id="comfyParamMusicSeconds" type="number" min="1" max="600" step="1" placeholder="Auto (120)" />
           </label>
           <label>
             <span id="comfyParamMusicCfgLabel" title="MiniMax Music 3 only. Guidance for the language-model stage — the half that decides what the song IS (structure, instrumentation, whether there are vocals at all), as opposed to the sampler's own cfg further up, which only affects the audio rendering. Higher follows the caption more literally; lower gives the model more room. Default 1.7.">Caption adherence (Music 3)</span>

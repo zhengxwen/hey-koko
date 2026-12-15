@@ -221,6 +221,15 @@ Used by several workflows — **install these first**.
 | **Image upscale / video enhance** | `4x-UltraSharp.pth`, `RealESRGAN_x4plus.pth` |
 | **360° panorama** (text→pano / image→pano) | `loras/equirectangular_flux_lora_v3_000003072.safetensors`<br>⚠️ This LoRA **only helps pure text→panorama** — for image→panorama the projected base already makes the poles converge. |
 
+### 4.8 Songs (text → song)
+
+| Workflow | Models | Node packs |
+|---|---|---|
+| **ACE Music v1 Flash**<br>⚠️ ACE Music v1 Flash Community License | `checkpoints/ace_music_v1_flash_int8_convrot.safetensors` (6.9 GB, from [`Comfy-Org/ACE-Music-V1-Flash`](https://huggingface.co/Comfy-Org/ACE-Music-V1-Flash)) — one file: planner LM, DiT and audio decoder | all core, **ComfyUI ≥ 0.49.0** |
+| **MiniMax Music 3**<br>⚠️ MiniMax-Music3 Community License | `diffusion_models/minimax_music3_dit_fp16.safetensors`<br>`text_encoders/minimax_music3_text_encoder_pruned_int8_convrot.safetensors`<br>`vae/minimax_music3_dav.safetensors` (from [`Comfy-Org/MiniMax-Music-3`](https://huggingface.co/Comfy-Org/MiniMax-Music-3)) | all core |
+
+The prompt is the description of the music; ⚙ *Lyrics* holds the words (empty = instrumental). With **Flash**, ⚙ *Song length* is the length the song is composed to (up to 600 s, 48 kHz stereo) and the song nearly always fills it. With **Music 3** it is a ceiling (up to 360 s, 44.1 kHz) and the model often ends sooner. On a DGX Spark, Flash needs about 0.6 s of compute per second of music and Music 3 about 3 s. Flash's own app streams songs while they play and can do covers and retakes; none of that is in the ComfyUI nodes. Songs made with Flash are credited as [ACE Music](https://acemusic.ai) on their message, as its license asks.
+
 ---
 
 ## 5. Minimal working subset

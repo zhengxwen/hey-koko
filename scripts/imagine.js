@@ -318,6 +318,8 @@ Usage
   imagine.js --batch shots.jsonl [options]
   imagine.js -m minimax-music3 -s 120 "Global Metadata: lo-fi hip-hop, 78 BPM…" \\
              --lyrics @song.txt                a song (flac); --lyrics is optional
+  imagine.js -m ace-music-v1-flash -s 90 "Warm Mandarin pop ballad, 76 BPM…" \\
+             --lyrics @song.txt                the same with ACE Music v1 Flash
   imagine.js --add clip.mp4 photo.jpg          file existing media, no generation
   imagine.js --list-models [filter]
   imagine.js --help <flag>                     legal values for one flag
@@ -341,15 +343,21 @@ Inputs
       --video <path>       source or reference video
       --audio <path>       source or reference audio
 
-Music (-m minimax-music3)
+Music (-m minimax-music3 | ace-music-v1-flash)
       --lyrics <text|@file>  song words. Section tags drive the STRUCTURE: [Intro] [Verse]
                            [Chorus] [Bridge] [Instrumental] [Solo] [Outro]. Leave it out
-                           (or use tags with no words) for an instrumental — and say so in
-                           the caption too, e.g. "the piece is entirely instrumental, no
-                           vocals, no wordless humming".
-                           The PROMPT is the caption: write it as Global Metadata /
-                           Vocal Details / Arrangement. --second is a CEILING; the model
-                           ends the song where it wants to (max 360).
+                           (or use tags with no words) for an instrumental. Music 3 also
+                           needs it said in the caption, e.g. "the piece is entirely
+                           instrumental, no vocals, no wordless humming"; Flash switches
+                           to instrumental on its own.
+                           The PROMPT is the caption. Music 3: write it as Global Metadata
+                           / Vocal Details / Arrangement; --second is a CEILING and the
+                           model ends the song where it wants to (max 360).
+                           Flash: plain English prose (name the language if the lyrics
+                           are not English); --second is the song's LENGTH, which it
+                           nearly always fills (max 600); caption + lyrics ≤ 4096 chars.
+                           ACE Music v1 Flash: ACE Music — https://acemusic.ai
+                           (ACE Music v1 Flash Community License)
 
 Generation
   -s, --second <n>         clip duration in seconds (server snaps to the model's frame grid;

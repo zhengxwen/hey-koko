@@ -307,6 +307,10 @@ const FILE_ID_RULES = [
   // model. The DiT is the only file that reaches an id: its text encoder and audio VAE
   // are companions resolved off disk, never dropdown entries.
   [/minimax.?music.?3/, "minimax-music3"],
+  // ACE Music v1 Flash. The generic fallback already yields this id for Comfy-Org's
+  // "ace_music_v1_flash_int8_convrot"; the rule pins it for the other spellings the
+  // upstream repo and its quantisers use ("ACE-Music-V1-Flash", "acemusic_v1_flash").
+  [/ace.?music.?v?1.?flash/, "ace-music-v1-flash"],
   // MiniMax-H3-Image BEFORE every H3 video rule: "minimax_h3_image_pruned_int8_convrot"
   // matches the bare /minimax.?h3/ below and would take the "minimax-h3-t2v" id — the same
   // id and the same precision as the stock fl2va int8 weight, so the two would fold into
@@ -404,6 +408,7 @@ const ID_LABELS = {
   "phantom-14b": "Phantom-Wan 14B",
   "phantom-1.3b": "Phantom-Wan 1.3B",
   "minimax-music3": "MiniMax Music 3 (text → song)",
+  "ace-music-v1-flash": "ACE Music v1 Flash (text → song)",
   "minimax-h3-image": "MiniMax H3 Image",
   "minimax-h3-t2v": "MiniMax H3 (t2v / i2v)",
   "minimax-h3-r2v": "MiniMax H3 (r2v)",

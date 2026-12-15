@@ -1702,6 +1702,10 @@ function comfyModelComponents(name) {
   if (/hunyuan[._-]?3d/.test(n)) return "Hunyuan3D 2.1 · ImageOnlyCheckpointLoader · BiRefNet cut-out · Hunyuan3Dv2Conditioning · KSampler · VAEDecodeHunyuan3D → VoxelToMesh · SaveGLB · optional PBR paint (Hy3D21 multi-view bake)";
   if (n === "triposplat") return "TripoSplat · UNETLoader · CLIPVision DINOv3 ViT-H · TripoSplatConditioning · KSampler · VAEDecodeTripoSplat → SplatToMesh · SaveGLB";
   if (/^moge/.test(n)) return "MoGe-2 · MoGeInference → MoGePointMapToMesh · SaveGLB";
+  // Songs — ahead of the generic checkpoint line at the bottom, which would describe
+  // Flash (a checkpoint) as CLIPTextEncode → KSampler, and Music 3 the same way.
+  if (/ace.?music.?v?1.?flash/.test(n)) return "ACE Music v1 Flash · CheckpointLoaderSimple (planner/composer LM + DiT + decoder in one file) · AceMusicFlashGenerateABC (YAML plan + ABC score) → TextEncodeAceMusicFlash (music tokens) · KSampler ab3/simple, 15 steps, cfg 1 · VAEDecodeAudio · 48 kHz stereo, up to 600 s";
+  if (/minimax.?music.?3/.test(n)) return "MiniMax Music 3 · UNETLoader · CLIP minimax_music3_text_encoder(minimax) · VAE minimax_music3_dav · MiniMaxMusic3TextEncode (LM writes the acoustic tokens) · KSampler euler/simple, 30 steps, cfg 1.7 · 44.1 kHz stereo, up to 360 s";
   // scail BEFORE animate: the "scail-2 (animate)" sentinel is literally
   // "scail2_animate", so a bare /animate/ test claimed it ran Wan Animate's pipeline.
   if (/scail/.test(n)) return "SCAIL-2 (character animation) · UNETLoader + lightx2v + DPO LoRA · SAM3 open-vocabulary subject tracking (no DWPose) · WanSCAILToVideo · reference_image batch + mask, paired by batch index";
@@ -2003,9 +2007,12 @@ export function updateComfyParamVisibility() {
   // so the prompt add-ons / guidance / denoise knobs would all silently do nothing.
   // Hunyuan3D is the one with a real KSampler, so it alone keeps the sampler row.
   const mesh = !!(state.comfyMeshModels && state.comfyMeshModels.has(m));
-  // Audio-only (MiniMax Music 3): no pixels anywhere, so every size / length / fps /
-  // interpolation / codec knob is meaningless — it gets its own four instead.
+  // Audio-only (MiniMax Music 3, ACE Music v1 Flash): no pixels anywhere, so every size /
+  // length / fps / interpolation / codec knob is meaningless — they get their own instead.
   const music = !!(state.comfyMusicModels && state.comfyMusicModels.has(m));
+  // Lyrics and length are shared; the LM-stage cfg_scale and the tiled decode exist only
+  // in Music 3's graph (Flash's LM has no cfg input, and its decoder already chunks).
+  const music3 = music && /minimax.?music.?3/i.test(m);
   // Hunyuan3D and TripoSplat run real KSamplers; MoGe has none (pure estimation).
   const meshSampler = mesh && (/hunyuan[._-]?3d/i.test(m) || m === "triposplat");
   // Hide a field by its <label> (or by a shared wrapper when a pair lives on one
@@ -2015,8 +2022,9 @@ export function updateComfyParamVisibility() {
   // generic frame-length and fps fields are hidden for it (duration is picked in
   // SECONDS below, and the recipe's output rate is fixed at 30 fps).
   const dancer = /dancer/i.test(m);
-  for (const el of [dom.comfyParamLyrics, dom.comfyParamMusicSeconds, dom.comfyParamMusicCfg]) setVis(el, music);
-  setVis(dom.comfyParamMusicTiled, music, ".comfyParamCheck");
+  for (const el of [dom.comfyParamLyrics, dom.comfyParamMusicSeconds]) setVis(el, music);
+  setVis(dom.comfyParamMusicCfg, music3);
+  setVis(dom.comfyParamMusicTiled, music3, ".comfyParamCheck");
   for (const el of [dom.comfyParamDanceStyle, dom.comfyParamDanceAmplitude, dom.comfyParamDanceDuration]) setVis(el, dancer);
   setVis(dom.comfyParamDanceQuality, dancer, ".comfyParamCheck");
   // Video timing — gen length is diffusion-only (an upscale / VFI keeps the source's own length).
