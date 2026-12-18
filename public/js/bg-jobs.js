@@ -1687,7 +1687,7 @@ export async function restoreBgJobsOnLoad() {
   const isEmptyJunk = (m) => !m.bgPlaceholder && m.role === 'assistant' && (!m.content || !m.content.trim())
     && !m.generatedImages && !m.generatedVideos && !m.generatedAudio && !m.generatedMeshes && !m.generatedThumbnails
     && !m.generatedVideoThumbnails && !m.contextImages && !m.thinking && !m.toolSteps
-    && !m.isFilePreview && !m.isCompactSummary && !m.translation;
+    && !m.isFilePreview && !m.isCompactSummary && !m.translation && !m.plugin;
   let removed = false;
   for (const tab of state.tabs) {
     if (!Array.isArray(tab.messages)) continue;

@@ -68,6 +68,9 @@ const comfyRelay = require("./server/comfy-relay"); // ComfyUI progress socket +
 const stickies = require("./server/stickies");    // sticky notes: shared Markdown docs the AI edits in place
 const vault = require("./server/vault");          // encryption.md: keyring, unlock sessions, sealed files
 const vaultTabs = require("./server/vault-tabs"); // encrypted chat tabs
+const plugins = require("./server/plugins");      // optional features from <DATA_DIR>/plugins/
+plugins.init();
+process.on("exit", () => plugins.disposeAll());
 
 console.log("[hey-koko] All modules loaded, starting server...");
 
@@ -236,6 +239,12 @@ const server = http.createServer((req, res) => {
   if (req.method === "POST" && req.url === "/api/browser/launch") {
     browserLaunch(req, res);
     return;
+  }
+
+  // Plugins (server/plugins.js): the list/enable endpoints, each plugin's own routes
+  // under /api/plugins/<id>/, and its page files under /plugins/<id>/.
+  if (req.url.startsWith("/api/plugins") || req.url.startsWith("/plugins/")) {
+    if (plugins.handle(req, res)) return;
   }
 
   if (req.method === "POST" && req.url === "/api/office/read") {

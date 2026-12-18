@@ -285,6 +285,11 @@ function saveChatMessage(message) {
   if (message.stickyOps?.length) stored.stickyOps = message.stickyOps;
   if (message.stickyClaim) stored.stickyClaim = true;
   if (message.fromSticky) stored.fromSticky = message.fromSticky;   // ▶ ran from this note/version
+  // A plugin's bubble (plugins.js): its data, and the id the plugin updates it by.
+  if (message.plugin) {
+    stored.plugin = message.plugin;
+    if (message.id) stored.id = message.id;
+  }
   // A background-job placeholder must survive a reload as a placeholder (not a blank
   // bubble): persist its id (the job's reattach anchor) + the placeholder fields so
   // restoreBgJobsOnLoad can re-link the job and renderChat re-renders the placeholder.

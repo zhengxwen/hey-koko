@@ -372,6 +372,13 @@
             <p class="hint" id="toolsHint">Let the AI decide when to search the web, recall memory, etc. Replies are non-streamed; use a tool-capable model.</p>
           </div>
 
+          <!-- Plugins (js/plugins-dialog.js): the label carries the on/total count and is
+               set by refreshPluginsConfigBtn(). -->
+          <div class="thinkingSetting">
+            <button id="pluginsConfigBtn" type="button" class="secondary toolsConfigBtn">Plugins…</button>
+            <p class="hint" id="pluginsHint">Optional features installed separately. Each one starts off.</p>
+          </div>
+
           <hr class="settingDivider" />
 
           <!-- The list, add row and "Extract from chat" live in a dialog (memory-dialog.js);

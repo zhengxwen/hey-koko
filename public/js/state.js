@@ -240,6 +240,7 @@ export const dom = {
   recordStatsToggle: document.querySelector("#recordStatsToggle"),
   showTranslateBtnsToggle: document.querySelector("#showTranslateBtns"),
   toolsConfigBtn: document.querySelector("#toolsConfigBtn"),
+  pluginsConfigBtn: document.querySelector("#pluginsConfigBtn"),
   numCtxSelect: document.querySelector("#numCtxSelect"),
   numCtxDisplay: document.querySelector("#numCtxDisplay"),
   llmParamsBtn: document.querySelector("#llmParamsBtn"),

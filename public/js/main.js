@@ -12,7 +12,7 @@ import { initAvatar, updateCloudBadge, relocalizeAvatarPicker } from './avatar.j
 import { pauseOrStopSpeech, populateVoiceList } from './speech.js';
 import { saveCurrentSettings, saveTabs, saveTabsNow, saveChat, loadSavedSettings, applyTranslateBtnsVisibility, addUserNameToHistory, renderUserNameDropdown, syncPersonaEditable } from './settings.js';
 import { parseDocCommand, handleDocCommand, setOfficeDocDeps, isOfficeFile } from './office-doc.js';
-import { loadTabs, getActiveTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState, isSealedTab } from './tabs.js';
+import { loadTabs, getActiveTab, getTab, renderTabs, addChatTab, switchTab, clearSelectedImage, clearSelectedFile, clearSelectedVideo, clearSelectedAudio, createTab, migrateImageFields, setRenderChat as tabsSetRenderChat, setRenderAttachments as tabsSetRenderAttachments, updateLockedState, isSealedTab } from './tabs.js';
 import { initVault, setVaultDeps, openUnlockDialog, relocalizeVault, isSealedMediaUrl } from './vault.js';   // encryption.md: encrypted chats
 import { initOllama, loadModels, loadImageModels, loadComfyModels, refreshBgWorkers, loadEmbedModels, updateImageGenOptions, updateComfyMultiHint, openModelBrowser, openComfyModelPicker, syncComfyModelPickLabel, relocalizeComfyModels, relocalizeBrowseOption, BROWSE_MODELS_VALUE } from './ollama.js';
 import { setDeps as imageGenSetDeps, videoThumbnail, videoNaturalSize, comfyModelSupportsRefMask } from './image-gen.js';
@@ -25,6 +25,8 @@ import { visibleText } from './sticky-protocol.js';
 import { setDeps as urlFetchSetDeps, handleUrlCommand, handleMultiUrlCommand } from './url-fetch.js';
 import { setToolCmdDeps } from './tool-cmd.js';
 import { openToolsDialog, refreshToolsConfigBtn } from './tools-dialog.js';
+import { setPluginDeps, initPlugins } from './plugins.js';
+import { openPluginsDialog, refreshPluginsConfigBtn } from './plugins-dialog.js';
 import { showCommandPopup, hideCommandPopup, moveCommandSelection, selectActiveCommand } from './commands.js';
 import { loadMentionDocs, loadMentionArchives, mentionContext, showMentionPopup, hideMentionPopup, moveMentionSelection, selectActiveMention, isMentionPopupOpen } from './mentions.js';
 import { initLightbox, initVideoLightbox, openMediaViewer } from './lightbox.js';
@@ -214,6 +216,7 @@ dom.uiLanguageSelect.addEventListener("change", () => {
   relocalizeAvatarPicker(); // avatar tooltips are localized (avatar_*)
   relocalizeStickyDock(); // dock labels are built in JS
   refreshToolsConfigBtn(); // label carries a count, so it's not in the static i18n bindings
+  refreshPluginsConfigBtn(); // same: on/total count
   relocalizeVault(); // 🔐 button tooltip
   renderTabs(); // an encrypted tab's placeholder title is localized
   renderChat();
@@ -255,6 +258,10 @@ if (dom.showTranslateBtnsToggle) {
 if (dom.toolsConfigBtn) {
   dom.toolsConfigBtn.addEventListener("click", openToolsDialog);
   refreshToolsConfigBtn();
+}
+if (dom.pluginsConfigBtn) {
+  dom.pluginsConfigBtn.addEventListener("click", () => openPluginsDialog().catch((e) => console.warn("[plugins] dialog failed:", e)));
+  refreshPluginsConfigBtn();
 }
 if (dom.libraryDistillToggle) {
   dom.libraryDistillToggle.addEventListener("change", saveCurrentSettings);
@@ -3100,6 +3107,12 @@ initStickyDock();
 // the first paint (sealed tabs render as a lock screen until it answers).
 setVaultDeps({ renderChat });
 initVault().catch((e) => console.warn("[vault] init failed:", e));
+
+// Plugins (js/plugins.js): loaded after the first paint and never awaited — a slow or
+// broken plugin must not hold up or break startup. Their bubbles show as plain text
+// until the renderer arrives, then the chat redraws once.
+setPluginDeps({ renderChat, saveChat, getTab });
+initPlugins().catch((e) => console.warn("[plugins] init failed:", e)).finally(refreshPluginsConfigBtn);
 
 // Initial render
 saveTabs();

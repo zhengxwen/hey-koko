@@ -23,6 +23,8 @@ import { translateMessage } from './translate.js';
 import { parseUrlCommand } from './url-fetch.js';
 import { parseToolCommand, handleToolCommand } from './tool-cmd.js';
 import { parseDocCommand, handleDocCommand } from './office-doc.js';
+import { findPluginCommand } from './plugin-registry.js';
+import { runPluginCommand, applyPluginRenderer } from './plugins.js';
 import { isTranscriptSection, transcriptMark, cardMark } from './library.js';
 import { parseAskCommand, handleAskCommand, handleAutoAsk } from './ask.js';
 import { kindIcon } from './mentions.js';
@@ -1577,6 +1579,12 @@ function resendChatMessage(index) {
   renderChat();
 
   if (parseNoteCommand(message.content)) return;
+  // A plugin command runs again; its old bubble (index+1) was dropped just above.
+  const pluginResend = findPluginCommand(message.content);
+  if (pluginResend) {
+    runPluginCommand(pluginResend, { tabId: state.activeTabId, content: message.content, resendIndex: index });
+    return;
+  }
   const searchResend = message.content.match(/^\/search\s+([\s\S]+)/);
   if (searchResend) {
     // The sources bubble (index+1) was already removed above; drop the answer too.
@@ -3782,6 +3790,14 @@ export async function sendMessage(content, image, tabId = state.activeTabId, fil
   state.dispatchFromSticky = null;
 
   markActivity();
+
+  // A command owned by an enabled plugin (plugins.js). Checked first: plugin names can
+  // never shadow a built-in one (plugin-registry.js refuses those at registration).
+  const pluginCmd = content ? findPluginCommand(content) : null;
+  if (pluginCmd) {
+    await runPluginCommand(pluginCmd, { tabId, content, image });
+    return;
+  }
 
   // Handle /remind command — schedule a proactive reminder
   if (content && /^\/remind(\s|$)/.test(content)) {
@@ -6176,6 +6192,9 @@ export function renderChat() {
     if (el && message.role === "assistant" && (message.stickyOps?.length || message.stickyClaim)) renderStickyReceipts(el, message, index);
     // Tag with the stable id so the jobs drawer can scroll a finished job into view.
     if (el && message.id) el.dataset.msgId = message.id;
+    // A plugin's bubble: its renderer draws it from message.plugin.data; with the plugin
+    // off or missing the bubble keeps its plain-text content (plugins.js).
+    if (el && message.plugin) applyPluginRenderer(el, message, index);
     // Backfill posters for videos generated before thumbnails existed, so they
     // also get a still for export/archive and a poster on next render.
     if (message.generatedVideos?.length && !message.generatedVideoThumbnails?.length) {

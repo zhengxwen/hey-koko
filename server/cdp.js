@@ -320,4 +320,5 @@ async function browserLaunch(req, res) {
   }
 }
 
-module.exports = { browserTabs, browserRead, browserLaunch };
+// The low-level helpers are shared with plugins through their sdk (server/plugins.js).
+module.exports = { browserTabs, browserRead, browserLaunch, listPageTargets, cdpEval, cdpCapture, LAUNCH_HINT };

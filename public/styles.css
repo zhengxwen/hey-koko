@@ -6675,6 +6675,8 @@ body.isResizingComposer {
   min-height: 28px;
 }
 .thinkingSetting .toolsConfigBtn:disabled { opacity: 0.45; cursor: default; }
+/* "Plugins… (1/2)" has no checkbox above it to indent under. */
+.thinkingSetting #pluginsConfigBtn { margin-left: 0; }
 
 .themeSettingLabel {
   font-weight: 650;
@@ -7897,6 +7899,12 @@ body.isResizingComposer {
   text-transform: none; letter-spacing: 0; font-weight: 500;
 }
 .toolsDlgMini:disabled { opacity: 0.45; cursor: default; }
+/* Plugins dialog (js/plugins-dialog.js) — rows reuse the tools dialog's. */
+.pluginsDlgError { font-size: 12px; color: var(--danger, #c0392b); line-height: 1.3; overflow-wrap: anywhere; }
+.pluginsDlgWarn { font-size: 12px; color: var(--warn, #d98324); line-height: 1.3; }
+.pluginsDlgEmpty { font-size: 13px; color: var(--muted); line-height: 1.5; margin: 12px 4px; }
+.pluginsDlgEmpty code { overflow-wrap: anywhere; }
+.pluginsDlgTrust { white-space: normal; line-height: 1.35; }
 
 /* Long-term memory dialog (memory-dialog.js) — reuses the zotero modal chrome; add row
    on top, one scrolling list, count + "Extract from chat" in the footer. Rows reuse
