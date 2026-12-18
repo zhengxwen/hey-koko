@@ -44,7 +44,7 @@ const ID_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const RESERVED_IDS = new Set(["enable"]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
-// id -> { id, dir, manifest, i18n, enabled, error, server, serverMtime }
+// id -> { id, dir, manifest, i18n, enabled, error, server, serverFiles }
 const plugins = new Map();
 
 const log = (...a) => console.log("[plugins]", ...a);
@@ -252,19 +252,34 @@ function makeSdk(p) {
 
 // ---- loading ----
 
+// The plugin's own modules currently in require's cache: server.js and whatever it
+// required from its folder.
+function pluginModules(p) {
+  return Object.keys(require.cache).filter((k) => k.startsWith(p.dir + path.sep));
+}
+
 function loadServer(p) {
   p.server = null;
-  p.serverMtime = 0;
+  p.serverFiles = null;
   if (!p.manifest.server) return;
   const file = path.join(p.dir, p.manifest.server);
-  // A disable-then-enable picks up the file as it is now.
-  delete require.cache[require.resolve(file)];
+  // A disable-then-enable picks up the files as they are now — server.js and its helpers.
+  for (const k of pluginModules(p)) delete require.cache[k];
   const mod = require(file);
   const api = typeof mod === "function" ? mod(makeSdk(p)) : mod;
   if (!api || typeof api !== "object") throw new Error("server.js must export a factory returning an object");
   if (api.route !== undefined && typeof api.route !== "function") throw new Error("route must be a function");
   p.server = api;
-  p.serverMtime = fs.statSync(file).mtimeMs;
+  p.serverFiles = new Map(pluginModules(p).map((f) => [f, fs.statSync(f, { throwIfNoEntry: false })?.mtimeMs || 0]));
+}
+
+// Any of the loaded server files changed on disk since it was loaded.
+function serverChanged(p) {
+  if (!p.serverFiles) return false;
+  for (const [f, mtime] of p.serverFiles) {
+    if ((fs.statSync(f, { throwIfNoEntry: false })?.mtimeMs || 0) !== mtime) return true;
+  }
+  return false;
 }
 
 function unloadServer(p) {
@@ -290,7 +305,7 @@ function scan() {
     if (id.startsWith(".")) continue;
     const dir = path.join(PLUGINS_DIR, id);
     if (!fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) continue;
-    const p = { id, dir: fs.realpathSync(dir), manifest: null, i18n: {}, enabled: enabled.has(id), error: "", server: null, serverMtime: 0 };
+    const p = { id, dir: fs.realpathSync(dir), manifest: null, i18n: {}, enabled: enabled.has(id), error: "", server: null, serverFiles: null };
     plugins.set(id, p);
     try {
       if (!ID_RE.test(id) || RESERVED_IDS.has(id)) throw new Error(`"${id}" is not a valid plugin id (lowercase letters, digits, dashes)`);
@@ -327,7 +342,6 @@ function fileMtime(p, rel) {
 
 function describe(p, local) {
   const m = p.manifest || {};
-  const curServer = fileMtime(p, m.server);
   return {
     id: p.id,
     name: m.name || { en: p.id },
@@ -342,9 +356,9 @@ function describe(p, local) {
     client: m.client ? `/plugins/${p.id}/${m.client}?v=${Math.round(fileMtime(p, m.client))}` : "",
     style: m.style ? `/plugins/${p.id}/${m.style}?v=${Math.round(fileMtime(p, m.style))}` : "",
     hasServer: !!m.server,
-    // server.js changed on disk after it was loaded: the page may already run the new
+    // Server code changed on disk after it was loaded: the page may already run the new
     // client.js against the old server code — say so instead of misbehaving quietly.
-    restartNeeded: !!(p.enabled && p.server && curServer && curServer !== p.serverMtime),
+    restartNeeded: !!(p.enabled && p.server && serverChanged(p)),
     i18n: p.i18n || {},
   };
 }

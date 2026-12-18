@@ -10,7 +10,7 @@
 // `content` must always read well on its own: it is what shows when the plugin is off
 // or missing, and what exports and archives carry. The plugin's renderer, when present,
 // draws the bubble from `data` instead.
-import { state } from './state.js';
+import { dom, state } from './state.js';
 import { t, getUILanguage } from './i18n.js';
 import { genId, escapeHtml } from './utils.js';
 import { markdownToHtml } from './markdown.js';
@@ -87,6 +87,8 @@ function makeApi(info) {
 
     chat: Object.freeze({
       activeTabId: () => state.activeTabId,
+      // The model picked in the chat's model dropdown (what an ordinary reply would use).
+      currentModel: () => dom.modelSelect?.value || "",
       getTab: (tabId) => deps.getTab(tabId),
       findMessage: (msgId) => {
         const hit = findMessage(msgId);
@@ -118,6 +120,12 @@ function makeApi(info) {
     }),
 
     ui: Object.freeze({ escapeHtml, markdownToHtml }),
+
+    // The co-browsing Chrome (server/cdp.js): start it, or bring it to the front when it
+    // already runs. Resolves { ok, already } or { error }.
+    browser: Object.freeze({
+      launch: () => fetch("/api/browser/launch", { method: "POST" }).then((r) => r.json()).catch((e) => ({ error: e.message })),
+    }),
   });
 }
 
